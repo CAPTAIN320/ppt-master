@@ -8,3 +8,8 @@ data
 **/__pycache__
 **/*.pyc
 .DS_Store
+
+# Archives and local backups
+*.zip
+*.bak
+*.bak-*

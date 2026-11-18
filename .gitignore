@@ -187,3 +187,10 @@ projects/*
 
 # PPT Exports
 exports
+
+# Local backup files and herd scratchpad
+*.bak
+*.bak-*
+.env.bak*
+.env.*.bak*
+.herd/
