@@ -15,18 +15,20 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
-DEFAULT_MODEL = "gpt-image-2.5-flare"
-DEFAULT_ALLOWED = ("gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image")
+DEFAULT_MODEL = "gpt-image-2"
+DEFAULT_ALLOWED = ("gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image")
 
 # Neutral one-liners: the LiteLLM config gives no capability description.
 _NOTES = {
-    "gpt-image-2.5-sunburst": "alternate OpenAI-family model",
+    "gpt-image-2": "default OpenAI image model",
+    "gpt-image-2.5-sunburst": "higher-quality alternate",
+    "gpt-image-2.5-flare": "faster alternate",
     "gemini-3.1-flash-image": "Google alternate",
 }
 
 
 def allowed_models() -> list[str]:
-    """Parse IMAGE_MODELS_ALLOWED (comma separated); fall back to the built-in three."""
+    """Parse IMAGE_MODELS_ALLOWED (comma separated); fall back to the built-in four."""
     raw = os.environ.get("IMAGE_MODELS_ALLOWED") or ""
     out: list[str] = []
     for part in raw.split(","):
