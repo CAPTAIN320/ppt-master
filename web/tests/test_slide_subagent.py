@@ -794,7 +794,7 @@ def test_strategist_catalog_completeness():
     assert "DO NOT need to be read" in cat and "BATCH your tool calls" in sp.get_system_prompt()
 
 
-REMOVED_IMAGE_MODELS = ("gpt-image-2", "gpt-image-1-mini", "gemini-3-pro-image", "gemini-3.1-flash-lite-image")
+REMOVED_IMAGE_MODELS = ("gpt-image-1", "gpt-image-1-mini", "gemini-3-pro-image", "gemini-3.1-flash-lite-image")
 
 
 class _Env:
@@ -822,22 +822,22 @@ class _Env:
 def test_image_models_allowlist_parsing_and_default():
     from web import image_models as im
     with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL=None):
-        assert im.allowed_models() == ["gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image"]
-        assert im.default_model() == "gpt-image-2.5-flare"
+        assert im.allowed_models() == ["gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image"]
+        assert im.default_model() == "gpt-image-2"
     with _Env(IMAGE_MODELS_ALLOWED="  a-model ,b-model,, a-model ", OPENAI_MODEL=" b-model "):
         assert im.allowed_models() == ["a-model", "b-model"]
         assert im.default_model() == "b-model"
-        assert im.is_allowed("a-model") and not im.is_allowed("gpt-image-2") and not im.is_allowed(None)
+        assert im.is_allowed("a-model") and not im.is_allowed("gpt-image-1") and not im.is_allowed(None)
     with _Env(IMAGE_MODELS_ALLOWED="   ", OPENAI_MODEL=""):
-        assert len(im.allowed_models()) == 3 and im.default_model() == "gpt-image-2.5-flare"
+        assert len(im.allowed_models()) == 4 and im.default_model() == "gpt-image-2"
 
 
 def test_image_models_manifest_sanitizing():
     from web import image_models as im
-    with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL="gpt-image-2.5-flare"), tempfile.TemporaryDirectory() as t:
+    with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL="gpt-image-2"), tempfile.TemporaryDirectory() as t:
         mp = Path(t) / "image_prompts.json"
         items = [
-            {"filename": "a.png", "prompt": "p", "aspect_ratio": "16:9", "status": "Pending", "model": "gpt-image-2"},
+            {"filename": "a.png", "prompt": "p", "aspect_ratio": "16:9", "status": "Pending", "model": "gpt-image-1"},
             {"id": "img2", "filename": "b.png", "prompt": "p", "aspect_ratio": "16:9", "status": "Pending", "model": "gemini-3.1-flash-image"},
             {"filename": "c.png", "prompt": "p", "aspect_ratio": "16:9", "status": "Pending"},
             {"filename": "d.png", "prompt": "p", "aspect_ratio": "16:9", "status": "Pending", "model": "gemini-3-pro-image"},
@@ -851,7 +851,7 @@ def test_image_models_manifest_sanitizing():
         assert "model" not in its[0] and "model" not in its[3] and "model" not in its[2]
         assert its[1]["model"] == "gemini-3.1-flash-image"
         assert len(notes) == 2
-        assert notes[0] == "[image-model-allowlist] item a.png: model 'gpt-image-2' not allowed -> using default 'gpt-image-2.5-flare'"
+        assert notes[0] == "[image-model-allowlist] item a.png: model 'gpt-image-1' not allowed -> using default 'gpt-image-2'"
         assert "item d.png" in notes[1] and "gemini-3-pro-image" in notes[1]
         assert not list(Path(t).glob("*.tmp"))
         # second pass is a no-op
@@ -865,14 +865,14 @@ def test_image_models_manifest_sanitizing():
 def test_image_models_cli_flag_sanitizing():
     from web import image_models as im
     with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL=None):
-        args, notes = im.sanitize_image_gen_call(["a prompt", "--model", "gpt-image-2", "--aspect_ratio", "16:9"], lambda p: Path(p))
+        args, notes = im.sanitize_image_gen_call(["a prompt", "--model", "gpt-image-1", "--aspect_ratio", "16:9"], lambda p: Path(p))
         assert args == ["a prompt", "--aspect_ratio", "16:9"]
-        assert notes == ["[image-model-allowlist] cli: model 'gpt-image-2' not allowed -> using default 'gpt-image-2.5-flare'"]
+        assert notes == ["[image-model-allowlist] cli: model 'gpt-image-1' not allowed -> using default 'gpt-image-2'"]
         args, notes = im.sanitize_image_gen_call(["p", "-m", "gpt-image-1-mini"], lambda p: Path(p))
         assert args == ["p"] and len(notes) == 1
         args, notes = im.sanitize_image_gen_call(["p", "--model=gemini-3-pro-image", "-f", "x"], lambda p: Path(p))
         assert args == ["p", "-f", "x"] and len(notes) == 1
-        for ok in ("gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image"):
+        for ok in ("gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image"):
             args, notes = im.sanitize_image_gen_call(["p", "--model", ok], lambda p: Path(p))
             assert args == ["p", "--model", ok] and notes == []
 
@@ -894,7 +894,7 @@ def test_image_models_failure_safe():
 
         def boom(p):
             raise RuntimeError("x")
-        args, notes = im.sanitize_image_gen_call(["--manifest", "m.json", "--model", "gpt-image-2"], boom)
+        args, notes = im.sanitize_image_gen_call(["--manifest", "m.json", "--model", "gpt-image-1"], boom)
         assert args == ["--manifest", "m.json"] and len(notes) == 1  # CLI part still applied
         # dispatch_tool path: a malformed manifest must not break run_script
         import web.tools as tl
@@ -905,9 +905,9 @@ def test_image_models_failure_safe():
             sd.mkdir(parents=True)
             (sd / "image_gen.py").write_text("import sys; print('ARGS', sys.argv[1:])")
             res = _run(dispatch_tool("run_script", {"script": "skills/ppt-master/scripts/image_gen.py",
-                                                    "args": ["--manifest", str(bad), "--model", "gpt-image-2"]}, "j", FakeStore()))
+                                                    "args": ["--manifest", str(bad), "--model", "gpt-image-1"]}, "j", FakeStore()))
             assert res["returncode"] == 0 and "--model" not in res["output"].split("[image-model-allowlist]")[0]
-            assert "[image-model-allowlist] cli: model 'gpt-image-2' not allowed" in res["output"]
+            assert "[image-model-allowlist] cli: model 'gpt-image-1' not allowed" in res["output"]
         finally:
             tl.REPO_ROOT = old
 
@@ -917,14 +917,14 @@ def test_project_block_lists_image_models():
         block = agent_runner._project_block({"path": "/app/projects/x", "canvas": "ppt169", "sources": []})
         sec = block.split("IMAGE MODELS", 1)[1].split("STRATEGIST CATALOG", 1)[0]
         assert len(sec) < 900, len(sec)
-        assert "default = gpt-image-2.5-flare" in sec
-        for n in ("gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image"):
+        assert "default = gpt-image-2." in sec
+        for n in ("gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image"):
             assert n in sec
         import re as _re
-        for n in REMOVED_IMAGE_MODELS:  # exact-token check ('gpt-image-2' is a prefix of the allowed 2.5 names)
+        for n in REMOVED_IMAGE_MODELS:  # exact-token check
             assert not _re.search(r"(?<![\w.-])" + _re.escape(n) + r"(?![\w.-])", block), n
         assert "Leave `model` unset" in sec
-    with _Env(IMAGE_MODELS_ALLOWED="gpt-image-2.5-flare,x-model", OPENAI_MODEL="gpt-image-2.5-flare"):
+    with _Env(IMAGE_MODELS_ALLOWED="gpt-image-2,x-model", OPENAI_MODEL="gpt-image-2"):
         sec = agent_runner._project_block({"path": "/p", "sources": []})
         assert "x-model" in sec and "gpt-image-2.5-sunburst" not in sec
 
