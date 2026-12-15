@@ -827,14 +827,21 @@ class _Env:
 def test_image_models_allowlist_parsing_and_default():
     from web import image_models as im
     with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL=None):
-        assert im.allowed_models() == ["gpt-image-2.5-sunburst", "gpt-image-2", "gpt-image-2.5-flare", "gemini-3.1-flash-image"]
+        assert im.allowed_models() == [
+            "gpt-image-2.5-sunburst",
+            "gpt-image-2.6-sunburst",
+            "gpt-image-2.6-flare",
+            "gpt-image-2",
+            "gpt-image-2.5-flare",
+            "gemini-3.1-flash-image",
+        ]
         assert im.default_model() == "gpt-image-2.5-sunburst"
     with _Env(IMAGE_MODELS_ALLOWED="  a-model ,b-model,, a-model ", OPENAI_MODEL=" b-model "):
         assert im.allowed_models() == ["a-model", "b-model"]
         assert im.default_model() == "b-model"
         assert im.is_allowed("a-model") and not im.is_allowed("gpt-image-1") and not im.is_allowed(None)
     with _Env(IMAGE_MODELS_ALLOWED="   ", OPENAI_MODEL=""):
-        assert len(im.allowed_models()) == 4 and im.default_model() == "gpt-image-2.5-sunburst"
+        assert len(im.allowed_models()) == 6 and im.default_model() == "gpt-image-2.5-sunburst"
 
 
 def test_image_models_manifest_sanitizing():
@@ -1419,6 +1426,43 @@ def test_auto_native_charts_tables_resolution():
             assert srv._resolve_native_charts_tables("orphan-job", plain_dir, None) is False
         finally:
             srv.store = orig_store
+
+
+def test_animated_gifs_toggle_and_gif_capable_model():
+    from web import image_models as im
+
+    # 1. gif_capable_model() selection across env configurations
+    with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL=None):
+        assert im.gif_capable_model() == "gpt-image-2.6-sunburst"
+    with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL="gpt-image-2.6-flare"):
+        assert im.gif_capable_model() == "gpt-image-2.6-flare"
+    with _Env(IMAGE_MODELS_ALLOWED="gpt-image-2.5-sunburst,gpt-image-2", OPENAI_MODEL=None):
+        assert im.gif_capable_model() is None
+
+    # 2. animated_gifs=False does not mention gif_frames
+    with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL=None):
+        msg_off = agent_runner._build_user_message("Quarterly Review", "ppt169", "gpt-5", [], animated_gifs=False)
+        assert "gif_frames" not in msg_off
+        assert "Animated GIF Visuals" not in msg_off
+
+    # 3. animated_gifs=True with default 2.5-sunburst and 2.6-sunburst allowed -> per-item model instruction
+    with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL="gpt-image-2.5-sunburst"):
+        msg_override = agent_runner._build_user_message("Quarterly Review", "ppt169", "gpt-5", [], animated_gifs=True)
+        assert "gif_frames" in msg_override
+        assert '"model": "gpt-image-2.6-sunburst"' in msg_override
+        assert "on `.gif` items" in msg_override
+
+    # 4. animated_gifs=True with default 2.6-sunburst -> default supports .gif directly
+    with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL="gpt-image-2.6-sunburst"):
+        msg_direct = agent_runner._build_user_message("Quarterly Review", "ppt169", "gpt-5", [], animated_gifs=True)
+        assert "gif_frames" in msg_direct
+        assert "The default model (`gpt-image-2.6-sunburst`) supports animated `.gif` directly" in msg_direct
+
+    # 5. animated_gifs=True with no 2.6+ model allowed -> static fallback guidance
+    with _Env(IMAGE_MODELS_ALLOWED="gpt-image-2.5-sunburst,gpt-image-2", OPENAI_MODEL=None):
+        msg_fallback = agent_runner._build_user_message("Quarterly Review", "ppt169", "gpt-5", [], animated_gifs=True)
+        assert "gif_frames" in msg_fallback
+        assert "fall back to a static `.png`/`.jpg`" in msg_fallback
 
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

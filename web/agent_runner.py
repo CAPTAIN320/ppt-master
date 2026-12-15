@@ -24,7 +24,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-from .image_models import image_models_block
+from .image_models import default_model, gif_capable_model, image_models_block
 from .job_store import JobStore
 from .llm_utils import (  # noqa: F401  (re-exported for backward compatibility)
     _detect_model_family,
@@ -500,6 +500,7 @@ def _build_user_message(
     editable_charts_tables: bool = False,
     cutout_images: bool = False,
     native_hyperlinks: bool = False,
+    animated_gifs: bool = False,
     icon_library_pref: str = "",
 ) -> str | list:
     """Build the initial user message for the agent."""
@@ -583,6 +584,33 @@ def _build_user_message(
             'v7.1.0 communication trace validation) so Executor emits valid `<a href="...">` links.'
         )
 
+    if animated_gifs:
+        _gif_model = gif_capable_model()
+        _dflt_model = default_model()
+        if _gif_model and _gif_model != _dflt_model:
+            _gif_model_note = (
+                f'Set `"model": "{_gif_model}"` on `.gif` items in `images/image_prompts.json` '
+                f"(the default model `{_dflt_model}` does not generate GIFs)."
+            )
+        elif _gif_model:
+            _gif_model_note = (
+                f"The default model (`{_dflt_model}`) supports animated `.gif` directly (no per-item `model` needed)."
+            )
+        else:
+            _gif_model_note = (
+                "Note: AI `.gif` generation requires a `gpt-image-2.6-*` model in `IMAGE_MODELS_ALLOWED` (none is currently "
+                "allowed). If `image_gen.py` rejects `gif_frames` on the current model, fall back to a static `.png`/`.jpg` "
+                "rather than blocking the deck, while preserving any user-uploaded `.gif` files."
+            )
+        parts.append(
+            "User enabled **Animated GIF Visuals**: "
+            "When AI images are used, Strategist and Image_Generator should include 1–2 looping animated `.gif` visuals "
+            "(e.g., cover/hero or a key process illustration) in `design_spec.md` §VIII and `images/image_prompts.json` "
+            'using a `.gif` filename, `"gif_frames": 9` (or `8`, valid range `2–16`), and optional `"gif_frame_ms": 200` '
+            '(never combine `gif_frames` with `slice_grid`/`slice_names`; may combine with `"background": "transparent"` '
+            f"for cutouts if desired). {_gif_model_note}"
+        )
+
     if icon_library_pref:
         if icon_library_pref == "none":
             parts.append(
@@ -645,6 +673,7 @@ async def run_job(
     editable_charts_tables: bool = False,
     cutout_images: bool = False,
     native_hyperlinks: bool = False,
+    animated_gifs: bool = False,
     icon_library_pref: str = "",
 ) -> None:
     """
@@ -677,6 +706,8 @@ async def run_job(
         await store.append_log(job_id, "[Agent] Cutout images: True\n")
     if native_hyperlinks:
         await store.append_log(job_id, "[Agent] Native hyperlinks: True\n")
+    if animated_gifs:
+        await store.append_log(job_id, "[Agent] Animated GIFs: True\n")
     if icon_library_pref:
         await store.append_log(job_id, f"[Agent] Icon library preference: {icon_library_pref}\n")
     await store.append_log(job_id, f"[Agent] Base URL: {agent_base_url}\n")
@@ -705,6 +736,7 @@ async def run_job(
         editable_charts_tables=editable_charts_tables,
         cutout_images=cutout_images,
         native_hyperlinks=native_hyperlinks,
+        animated_gifs=animated_gifs,
         icon_library_pref=icon_library_pref,
     )
     messages: list[dict[str, Any]] = [

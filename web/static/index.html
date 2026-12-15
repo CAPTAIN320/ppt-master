@@ -2054,6 +2054,14 @@
               <span class="toggle-slider" aria-hidden="true"></span>
             </span>
           </label>
+          <label class="feature-toggle-row" for="animated-gifs-toggle"
+                 title="Generate looping animated .gif illustrations (2–16 frames; requires a gpt-image-2.6-* image model) where visually impactful.">
+            <span class="feature-toggle-label">Animated GIFs</span>
+            <span class="toggle-switch">
+              <input type="checkbox" id="animated-gifs-toggle" />
+              <span class="toggle-slider" aria-hidden="true"></span>
+            </span>
+          </label>
           <label class="feature-toggle-row" for="native-hyperlinks-toggle"
                  title="Add clickable external source URLs and internal slide-jump links (e.g. interactive TOC/agenda).">
             <span class="feature-toggle-label">Native hyperlinks</span>
@@ -2699,6 +2707,7 @@ async function startJob() {
   formData.append('auto_confirm', document.getElementById('auto-approve-checkbox').checked ? 'true' : 'false');
   formData.append('editable_charts_tables', editableChartsTables ? 'true' : 'false');
   formData.append('cutout_images', document.getElementById('cutout-images-toggle').checked ? 'true' : 'false');
+  formData.append('animated_gifs', document.getElementById('animated-gifs-toggle').checked ? 'true' : 'false');
   formData.append('native_hyperlinks', document.getElementById('native-hyperlinks-toggle').checked ? 'true' : 'false');
   const slideCountPref = document.getElementById('slide-count-select').value;
   if (slideCountPref) formData.append('slide_count_pref', slideCountPref);

@@ -103,12 +103,14 @@ async def create_job(
     editable_charts_tables: str = Form(default="false"),
     cutout_images: str = Form(default="false"),
     native_hyperlinks: str = Form(default="false"),
+    animated_gifs: str = Form(default="false"),
     icon_library_pref: str = Form(default=""),
 ):
     """Create a new PPT generation job."""
     editable_ct_bool = editable_charts_tables.strip().lower() == "true"
     cutout_images_bool = cutout_images.strip().lower() == "true"
     native_hyperlinks_bool = native_hyperlinks.strip().lower() == "true"
+    animated_gifs_bool = animated_gifs.strip().lower() == "true"
     icon_pref = icon_library_pref.strip()
     if icon_pref not in _ALLOWED_ICON_LIBRARY_PREFS:
         icon_pref = ""
@@ -148,6 +150,7 @@ async def create_job(
             editable_charts_tables=editable_ct_bool,
             cutout_images=cutout_images_bool,
             native_hyperlinks=native_hyperlinks_bool,
+            animated_gifs=animated_gifs_bool,
             icon_library_pref=icon_pref,
         )
     )

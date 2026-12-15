@@ -11,24 +11,36 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Callable
 
 DEFAULT_MODEL = "gpt-image-2.5-sunburst"
-DEFAULT_ALLOWED = ("gpt-image-2.5-sunburst", "gpt-image-2", "gpt-image-2.5-flare", "gemini-3.1-flash-image")
+DEFAULT_ALLOWED = (
+    "gpt-image-2.5-sunburst",
+    "gpt-image-2.6-sunburst",
+    "gpt-image-2.6-flare",
+    "gpt-image-2",
+    "gpt-image-2.5-flare",
+    "gemini-3.1-flash-image",
+)
 
 # Neutral one-liners: the LiteLLM config gives no capability description.
 _NOTES = {
     "gpt-image-2.5-sunburst": "default OpenAI image model (supports transparent backgrounds, xhigh/max quality, reference_image)",
+    "gpt-image-2.6-sunburst": "GPT Image 2.6 (supports animated .gif via gif_frames 2-16 and transparent backgrounds)",
+    "gpt-image-2.6-flare": "faster GPT Image 2.6 alternate (supports animated .gif via gif_frames 2-16 and transparent backgrounds)",
     "gpt-image-2": "previous OpenAI image model",
     "gpt-image-2.5-flare": "faster alternate (supports transparent backgrounds)",
     "gemini-3.1-flash-image": "Google alternate",
 }
 
+_GIF_CAPABLE_RE = re.compile(r"^gpt-image-2\.([6-9]|\d{2,})\b")
+
 
 def allowed_models() -> list[str]:
-    """Parse IMAGE_MODELS_ALLOWED (comma separated); fall back to the built-in four."""
+    """Parse IMAGE_MODELS_ALLOWED (comma separated); fall back to DEFAULT_ALLOWED."""
     raw = os.environ.get("IMAGE_MODELS_ALLOWED") or ""
     out: list[str] = []
     for part in raw.split(","):
@@ -44,6 +56,22 @@ def default_model() -> str:
 
 def is_allowed(model) -> bool:
     return isinstance(model, str) and model.strip() in allowed_models()
+
+
+def gif_capable_model() -> str | None:
+    """Return the first GPT Image 2.6+ model (default first, then allowlist), or None."""
+    candidates: list[str] = []
+    dflt = default_model()
+    allowed = allowed_models()
+    if dflt and dflt in allowed:
+        candidates.append(dflt)
+    for m in allowed:
+        if m not in candidates:
+            candidates.append(m)
+    for m in candidates:
+        if _GIF_CAPABLE_RE.match(m.strip().lower()):
+            return m
+    return None
 
 
 def sanitize_cli_model(args: list[str]) -> tuple[list[str], list[str]]:
@@ -143,9 +171,15 @@ def image_models_block() -> str:
     lines = [f"IMAGE MODELS (image_gen.py): default = {dflt}."]
     if alts:
         lines.append("Allowed alternates: " + "; ".join(f"{m} ({_NOTES.get(m, 'alternate model')})" for m in alts) + ".")
+    gif_model = gif_capable_model()
+    gif_note = (
+        f" Animated .gif (`gif_frames`: 2-16) requires a 2.6+ model (e.g., `{gif_model}`)."
+        if gif_model
+        else ""
+    )
     lines.append(
         "Leave `model` unset in image_prompts.json items to use the default. Per-item `\"background\": \"transparent\"` is supported "
-        "on supported models for isolated illustrations/cutouts. Only set a per-item `model` when there is a clear "
+        f"on supported models for isolated illustrations/cutouts.{gif_note} Only set a per-item `model` when there is a clear "
         "reason, using ONLY the allowed names; anything else is ignored."
     )
     return "\n".join(lines) + "\n"
