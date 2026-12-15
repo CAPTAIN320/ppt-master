@@ -807,19 +807,62 @@ def _run_svg_to_pptx(
         raise HTTPException(status_code=500, detail="Export succeeded but no PPTX file was produced")
 
 
+_NATIVE_CHART_TABLE_MARKERS = (
+    'data-pptx-replace-with="chart"',
+    "data-pptx-replace-with='chart'",
+    'data-pptx-replace-with="table"',
+    "data-pptx-replace-with='table'",
+)
+
+
+def _has_native_chart_or_table_markers(proj_dir: Path) -> bool:
+    """Return True if any SVG in proj_dir/svg_output declares a native chart or table marker."""
+    svg_dir = proj_dir / "svg_output"
+    if not svg_dir.is_dir():
+        return False
+    try:
+        svg_files = list(svg_dir.glob("*.svg"))
+    except OSError:
+        return False
+    for svg_path in svg_files:
+        try:
+            content = svg_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if any(marker in content for marker in _NATIVE_CHART_TABLE_MARKERS):
+            return True
+    return False
+
+
+def _resolve_native_charts_tables(
+    job_id: str,
+    proj_dir: Path,
+    explicit: Optional[bool],
+) -> bool:
+    """Resolve whether --native-charts-and-tables should be enabled for export."""
+    if explicit is not None:
+        return bool(explicit)
+    job = store.get_job(job_id)
+    if job is not None:
+        if not bool(job.get("native_charts_tables")):
+            return False
+        return _has_native_chart_or_table_markers(proj_dir)
+    return _has_native_chart_or_table_markers(proj_dir)
+
+
 @app.get("/jobs/{job_id}/download")
 async def download_pptx(
     job_id: str,
     background_tasks: BackgroundTasks,
     animation: str = Query(default="none", pattern="^(none|auto)$"),
-    native_charts_tables: bool = Query(default=False),
+    native_charts_tables: Optional[bool] = Query(default=None),
 ):
     """On-demand PPTX export — generates from SVG on every request, streams, then deletes the temp file.
 
     No PPTX is saved permanently. The file exists on disk only for the duration
     of the HTTP response.
 
-    Accepts `animation` ("none" | "auto") and `native_charts_tables` (bool).
+    Accepts `animation` ("none" | "auto") and optional `native_charts_tables` (auto-resolved when omitted).
     """
     proj_dir = _resolve_proj_dir(job_id)
     project_name = proj_dir.name
@@ -829,7 +872,12 @@ async def download_pptx(
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
 
-    _run_svg_to_pptx(proj_dir, tmp_path, animation=animation, native_charts_tables=native_charts_tables)
+    _run_svg_to_pptx(
+        proj_dir,
+        tmp_path,
+        animation=animation,
+        native_charts_tables=_resolve_native_charts_tables(job_id, proj_dir, native_charts_tables),
+    )
 
     # Schedule deletion after the response is fully streamed.
     background_tasks.add_task(tmp_path.unlink, True)
@@ -850,11 +898,11 @@ async def export_pptx(
     job_id: str,
     background_tasks: BackgroundTasks,
     animation: str = Query(default="none", pattern="^(none|auto)$"),
-    native_charts_tables: bool = Query(default=False),
+    native_charts_tables: Optional[bool] = Query(default=None),
 ):
     """Generate a PPTX on-demand from SVG files — no file is saved permanently.
 
-    Accepts `animation` ("none" | "auto") and `native_charts_tables` (bool).
+    Accepts `animation` ("none" | "auto") and optional `native_charts_tables` (auto-resolved when omitted).
     """
     proj_dir = _resolve_proj_dir(job_id)
     project_name = proj_dir.name
@@ -863,7 +911,12 @@ async def export_pptx(
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
 
-    _run_svg_to_pptx(proj_dir, tmp_path, animation=animation, native_charts_tables=native_charts_tables)
+    _run_svg_to_pptx(
+        proj_dir,
+        tmp_path,
+        animation=animation,
+        native_charts_tables=_resolve_native_charts_tables(job_id, proj_dir, native_charts_tables),
+    )
 
     background_tasks.add_task(tmp_path.unlink, True)
 

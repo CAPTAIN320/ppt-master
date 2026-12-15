@@ -1349,6 +1349,77 @@ def test_native_projection_blocker_promotion_and_checklist():
     for token in ("SVG-FIRST PROJECTION CHECKLIST", "columns[]", "show_legend", "major_unit", "show_value"):
         assert token in block, (token, block)
 
+
+
+def test_auto_native_charts_tables_resolution():
+    try:
+        from web import server as srv
+    except (ImportError, OSError):
+        return  # host run without fastapi or /app
+
+    class _JobStubStore:
+        def __init__(self, jobs):
+            self._jobs = jobs
+
+        def get_job(self, job_id):
+            return self._jobs.get(job_id)
+
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+
+        empty_dir = root / "empty"
+        empty_dir.mkdir()
+
+        plain_dir = root / "plain"
+        (plain_dir / "svg_output").mkdir(parents=True)
+        (plain_dir / "svg_output" / "01_plain.svg").write_text(GOOD_SVG, encoding="utf-8")
+
+        chart_dir = root / "chart"
+        (chart_dir / "svg_output").mkdir(parents=True)
+        (chart_dir / "svg_output" / "01_chart.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720">'
+            '<g id="c1" data-pptx-replace-with="chart"></g></svg>',
+            encoding="utf-8",
+        )
+
+        table_dir = root / "table"
+        (table_dir / "svg_output").mkdir(parents=True)
+        (table_dir / "svg_output" / "01_table.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720">'
+            '<g id="t1" data-pptx-replace-with="table"></g></svg>',
+            encoding="utf-8",
+        )
+
+        assert srv._has_native_chart_or_table_markers(empty_dir) is False
+        assert srv._has_native_chart_or_table_markers(plain_dir) is False
+        assert srv._has_native_chart_or_table_markers(chart_dir) is True
+        assert srv._has_native_chart_or_table_markers(table_dir) is True
+
+        orig_store = srv.store
+        srv.store = _JobStubStore({
+            "job-native-on": {"id": "job-native-on", "native_charts_tables": True},
+            "job-native-off": {"id": "job-native-off", "native_charts_tables": False},
+        })
+        try:
+            # Explicit True/False overrides always win
+            assert srv._resolve_native_charts_tables("job-native-off", plain_dir, True) is True
+            assert srv._resolve_native_charts_tables("job-native-on", chart_dir, False) is False
+            assert srv._resolve_native_charts_tables("orphan-job", plain_dir, True) is True
+            assert srv._resolve_native_charts_tables("orphan-job", table_dir, False) is False
+
+            # Tracked job with native_charts_tables=True + chart marker -> True
+            assert srv._resolve_native_charts_tables("job-native-on", chart_dir, None) is True
+            # Tracked job with native_charts_tables=True + plain SVGs -> False
+            assert srv._resolve_native_charts_tables("job-native-on", plain_dir, None) is False
+            # Tracked job with native_charts_tables=False + table marker -> False
+            assert srv._resolve_native_charts_tables("job-native-off", table_dir, None) is False
+
+            # Orphan directory (store.get_job returns None): marker-driven
+            assert srv._resolve_native_charts_tables("orphan-job", table_dir, None) is True
+            assert srv._resolve_native_charts_tables("orphan-job", plain_dir, None) is False
+        finally:
+            srv.store = orig_store
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0
