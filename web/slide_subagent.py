@@ -188,17 +188,25 @@ def _flat_value(text: str, key: str) -> str:
 
 
 def read_spec_lock(project_path: str | Path) -> tuple[str, dict[str, Any]]:
-    """Return ``(raw_text, info)`` with mode, visual_style, viewBox and per-page maps."""
+    """Return ``(raw_text, info)`` with mode, visual_style, viewBox, communication, and per-page maps."""
     raw = _read(Path(project_path) / "spec_lock.md")
     sections = _parse_lock(raw)
+    comm = sections.get("communication", {})
+    raw_images = sections.get("images", {})
+    # v7.1.0 images may be pipe-delimited: "images/<file> | source=<via> | crop=<adaptive|no-crop>"
+    clean_images = {k: v.split("|", 1)[0].strip() for k, v in raw_images.items()}
     info: dict[str, Any] = {
         "mode": _flat_value(raw, "mode"),
         "visual_style": _flat_value(raw, "visual_style"),
         "viewBox": sections.get("canvas", {}).get("viewBox", "") or _flat_value(raw, "viewBox"),
+        "primary_language": comm.get("primary_language", "") or _flat_value(raw, "primary_language"),
+        "pptx_structure": sections.get("pptx_structure", {}),
         "page_layouts": sections.get("page_layouts", {}),
+        "page_visualizations": sections.get("page_visualizations", {}),
         "page_charts": sections.get("page_charts", {}),
         "page_rhythm": sections.get("page_rhythm", {}),
-        "images": sections.get("images", {}),
+        "images": clean_images,
+        "images_raw": raw_images,
     }
     return raw, info
 
@@ -359,7 +367,7 @@ def _system_prompt(project: Path, lock_info: dict[str, Any], level: int) -> str:
             return "\n\n---\n\n".join(p for p in parts if p.strip())
     refs = SKILL_DIR / "references"
     exec_text = _read(refs / "executor-base.md")
-    std_text = _read(refs / "shared-standards.md")
+    std_text = _read(refs / "shared-standards-core.md") or _read(refs / "shared-standards.md")
     has_layouts = bool(lock_info.get("page_layouts")) or (project / "templates").is_dir()
 
     exec_nums = {2, 3, 4, 6, 7}
@@ -468,24 +476,43 @@ def build_slide_messages(
         brief_text = f"(No '#### Slide {slide_number:02d}' block found in design_spec.md §IX — derive this page from the design spec and the instructions below.)"
 
     layout_ref = _clean_ref(lock_info["page_layouts"].get(page_key, "")) if lock_info.get("page_layouts") else ""
+    viz_ref = _clean_ref(lock_info["page_visualizations"].get(page_key, "")) if lock_info.get("page_visualizations") else ""
     chart_ref = _clean_ref(lock_info["page_charts"].get(page_key, "")) if lock_info.get("page_charts") else ""
     rhythm = _clean_ref(lock_info["page_rhythm"].get(page_key, "")) if lock_info.get("page_rhythm") else ""
+    primary_lang = lock_info.get("primary_language", "")
 
     layout_svg = ""
     if layout_ref:
         base = layout_ref[:-4] if layout_ref.lower().endswith(".svg") else layout_ref
         layout_svg = _template_svg(project, f"{Path(base).name}.svg")
-    chart_svg = ""
-    if chart_ref:
+    viz_svg = ""
+    viz_label = ""
+    if viz_ref:
+        vbase = viz_ref[:-4] if viz_ref.lower().endswith(".svg") else viz_ref
+        if vbase.startswith("chart/"):
+            viz_label = f"{vbase}.svg"
+            viz_svg = _template_svg(project, f"charts/{vbase[len('chart/'):]}.svg")
+        elif vbase.startswith("table/"):
+            viz_label = f"{vbase}.svg"
+            viz_svg = _template_svg(project, f"tables/{vbase[len('table/'):]}.svg")
+        else:
+            viz_label = f"{vbase}.svg"
+            viz_svg = _template_svg(project, f"{vbase}.svg")
+    elif chart_ref:
         base = chart_ref[:-4] if chart_ref.lower().endswith(".svg") else chart_ref
-        chart_svg = _template_svg(project, f"charts/{Path(base).name}.svg")
+        viz_label = f"{chart_ref}.svg"
+        viz_svg = _template_svg(project, f"charts/{Path(base).name}.svg")
 
     this_page = [f"<this_page>", f"slide_number: {slide_number}", f"filename: {fname}", f"page_key: {page_key}"]
+    if primary_lang:
+        this_page.append(f"lang: {primary_lang}")
     if rhythm:
         this_page.append(f"page_rhythm: {rhythm}")
     if layout_ref:
         this_page.append(f"page_layout_template: {layout_ref}")
-    if chart_ref:
+    if viz_ref:
+        this_page.append(f"page_visualization_template: {viz_ref}")
+    elif chart_ref:
         this_page.append(f"page_chart_template: {chart_ref}")
     this_page.append(f"with_notes: {'true' if with_notes else 'false'}")
     this_page.append("\n## Page brief (design_spec.md §IX)\n" + brief_text)
@@ -494,8 +521,8 @@ def build_slide_messages(
         this_page.append("\n## Adjacent pages\n" + adj)
     if layout_svg:
         this_page.append(f"\n## Layout template ({layout_ref}.svg)\n```svg\n{layout_svg}\n```")
-    if chart_svg:
-        this_page.append(f"\n## Chart template ({chart_ref}.svg)\n```svg\n{chart_svg}\n```")
+    if viz_svg:
+        this_page.append(f"\n## Visualization template ({viz_label})\n```svg\n{viz_svg}\n```")
     if extra_instructions:
         this_page.append("\n## Extra instructions for this slide\n" + extra_instructions[:2000])
     this_page.append("</this_page>")
@@ -507,6 +534,11 @@ def build_slide_messages(
             confirm_text = "<user_confirmations>\n" + json.dumps(confirm_result, ensure_ascii=False)[:2000] + "\n</user_confirmations>\n\n"
         except Exception:
             confirm_text = ""
+
+    calibration_raw = _read(project / "validation" / "text_calibration.json")
+    calibration_text = ""
+    if calibration_raw.strip():
+        calibration_text = f"<text_calibration>\n{calibration_raw[:8000]}\n</text_calibration>\n\n"
 
     anchors_all = style_anchors(project, fname, max_n=1, cap=3500)
     compact = compact_prompt_enabled()
@@ -525,7 +557,7 @@ def build_slide_messages(
             f"<spec_lock.md>\n{lock_raw}\n</spec_lock.md>\n\n"
             f"<design_spec.md>\n{spec}\n</design_spec.md>\n\n"
             f"<image_facts>\n{image_facts(project, lock_info)}\n</image_facts>\n\n"
-            f"{confirm_text}{chrome}{anchor_text}{this_page_text}\n\n"
+            f"{calibration_text}{confirm_text}{chrome}{anchor_text}{this_page_text}\n\n"
             f"Generate slide {slide_number} now. Reply with the <svg> element"
             + (" followed by <notes>." if with_notes else " only.")
         )
@@ -558,17 +590,38 @@ def extract_svg_notes(text: str) -> tuple[str | None, str | None]:
     return svg, notes
 
 
-def _run_quality_check(svg_path: Path) -> dict[str, Any]:
+def _run_quality_check(svg_path: Path, expected_viewbox: str | None = None) -> dict[str, Any]:
     try:
         scripts = str(SKILL_DIR / "scripts")
         if scripts not in sys.path:
             sys.path.insert(0, scripts)
         from svg_quality_checker import SVGQualityChecker  # type: ignore
 
-        res = SVGQualityChecker().check_file(str(svg_path))
+        kwargs: dict[str, Any] = {}
+        if expected_viewbox:
+            kwargs["expected_viewbox"] = expected_viewbox
+        res = SVGQualityChecker().check_file(str(svg_path), **kwargs)
         return {"errors": list(res.get("errors", [])), "warnings": list(res.get("warnings", [])), "checked": True}
     except Exception as exc:  # checker unavailable → don't block the pipeline
         return {"errors": [], "warnings": [f"quality checker unavailable: {exc}"[:160]], "checked": False}
+
+
+def _write_final_quality_report(project: Path) -> bool:
+    """Run svg_quality_checker.py --canonical-authoring --stage final --json to write validation/svg_quality_report.json."""
+    import subprocess
+
+    checker = SKILL_DIR / "scripts" / "svg_quality_checker.py"
+    if not checker.is_file():
+        return False
+    proc = subprocess.run(
+        [sys.executable, str(checker), str(project), "--canonical-authoring", "--stage", "final", "--json"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    report = project / "validation" / "svg_quality_report.json"
+    return proc.returncode == 0 and report.is_file()
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -718,7 +771,9 @@ async def _generate_one(args: dict[str, Any], *, job_id: str, store: Any, ctx: A
 
     await asyncio.to_thread(_atomic_write, svg_path, svg)
     store.set_project_path(job_id, str(project))
-    qc = await asyncio.to_thread(_run_quality_check, svg_path)
+    _, lock_info = read_spec_lock(project)
+    exp_vb = lock_info.get("viewBox") or None
+    qc = await asyncio.to_thread(_run_quality_check, svg_path, exp_vb)
     corrected = False
 
     if qc["errors"] and not store.is_cancelled(job_id):
@@ -737,7 +792,7 @@ async def _generate_one(args: dict[str, Any], *, job_id: str, store: Any, ctx: A
             if fixed_svg:
                 backup = svg
                 await asyncio.to_thread(_atomic_write, svg_path, fixed_svg)
-                qc2 = await asyncio.to_thread(_run_quality_check, svg_path)
+                qc2 = await asyncio.to_thread(_run_quality_check, svg_path, exp_vb)
                 corrected = True
                 if len(qc2["errors"]) <= len(qc["errors"]):
                     qc = qc2
@@ -948,6 +1003,13 @@ async def generate_slides_batch(args: dict[str, Any], *, job_id: str, store: Any
 
     generated.sort(key=lambda g: g["slide"])
     failed.sort(key=lambda g: g["slide"])
+    err_total = sum(g["errors"] for g in generated)
+    quality_report_written = False
+    if not failed and not cancelled and err_total == 0:
+        try:
+            quality_report_written = await asyncio.to_thread(_write_final_quality_report, project)
+        except Exception:
+            quality_report_written = False
     if cancelled and not generated and not failed:
         overall = "cancelled"
     elif failed or cancelled:
@@ -960,8 +1022,9 @@ async def generate_slides_batch(args: dict[str, Any], *, job_id: str, store: Any
         "failed": failed,
         "skipped": skipped,
         "quality_totals": {
-            "errors": sum(g["errors"] for g in generated),
+            "errors": err_total,
             "warnings": sum(g["warnings"] for g in generated),
         },
         "notes_total": bool(notes_total),
+        "quality_report_written": bool(quality_report_written),
     }

@@ -99,8 +99,21 @@ def _is_reference_path(path: str) -> bool:
         return True
     base = Path(p).name
     return (
-        base in ("strategist.md", "executor-base.md", "shared-standards.md")
-        or ("references/" in p and base.startswith("image-"))
+        base in (
+            "strategist.md",
+            "plan-core.md",
+            "executor-base.md",
+            "shared-standards.md",
+            "shared-standards-core.md",
+            "semantic-svg.md",
+            "svg-effects.md",
+        )
+        or ("references/" in p and (
+            base.startswith("image-")
+            or base.startswith("strategist-")
+            or base.startswith("executor-")
+            or base.startswith("native-")
+        ))
         or "/modes/" in p
         or "/visual-styles/" in p
     )
@@ -378,15 +391,25 @@ async def _preinit_project(
 
     # Brand template == SKILL.md Step 3 'brand' dispatch, done here (no agent turns)
     brand_applied = False
+    brand_spec_rel = "templates/design_spec.md"
     if theme in _BRAND_PATHS:
-        src = REPO_ROOT / _BRAND_PATHS[theme]
-        if src.is_dir():
-            shutil.copytree(src, project / "templates", dirs_exist_ok=True)
-            (project / "images").mkdir(exist_ok=True)
-            for f in list((project / "templates").rglob("*")):
-                if f.is_file() and f.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}:
-                    shutil.move(str(f), str(project / "images" / f.name))
-            brand_applied = (project / "templates" / "design_spec.md").is_file()
+        brand_rel = _BRAND_PATHS[theme].rstrip("/")
+        brand_src = REPO_ROOT / brand_rel
+        if brand_src.is_dir():
+            at = "skills/ppt-master/scripts/apply_template.py"
+            rc_at, _out_at = await _run_cli(job_id, store, at, str(project), "--root", brand_rel)
+            brand_id = brand_src.name
+            candidate_spec = project / "templates" / f"design_spec.brand.{brand_id}.md"
+            if rc_at == 0 and candidate_spec.is_file():
+                brand_applied = True
+                brand_spec_rel = f"templates/design_spec.brand.{brand_id}.md"
+            else:
+                shutil.copytree(brand_src, project / "templates", dirs_exist_ok=True)
+                (project / "images").mkdir(exist_ok=True)
+                for f in list((project / "templates").rglob("*")):
+                    if f.is_file() and f.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}:
+                        shutil.move(str(f), str(project / "images" / f.name))
+                brand_applied = (project / "templates" / "design_spec.md").is_file()
 
     # Uploads -> sources/ with --copy (NOT --move): _build_user_message still reads the
     # uploaded image bytes from uploaded_files[].path for the multimodal blocks.
@@ -394,7 +417,13 @@ async def _preinit_project(
         await _run_cli(job_id, store, pm, "import-sources", str(project), *[f["path"] for f in uploaded_files], "--copy")
     src_dir = project / "sources"
     sources = sorted(p.name for p in src_dir.iterdir() if p.is_file()) if src_dir.is_dir() else []
-    return {"path": str(project), "canvas": canvas_format, "brand": brand_applied, "sources": sources}
+    return {
+        "path": str(project),
+        "canvas": canvas_format,
+        "brand": brand_applied,
+        "brand_spec_rel": brand_spec_rel,
+        "sources": sources,
+    }
 
 
 def _project_block(project: dict) -> str:
@@ -403,30 +432,34 @@ def _project_block(project: dict) -> str:
     pp = project["path"]
     sources = project.get("sources") or []
     sources_s = ", ".join(sources) if sources else f"(empty - topic-only; write research notes to {pp}/sources/<slug>.md if useful)"
+    brand_spec_rel = project.get("brand_spec_rel", "templates/design_spec.md")
     brand_s = (
-        "applied: templates/design_spec.md (kind: brand) is the locked identity - read it ONCE at Step 4"
+        f"applied: {brand_spec_rel} (kind: brand) is the locked identity - read it ONCE at Step 4"
         if project.get("brand")
         else "none (free design)"
     )
     return (
-        "PROJECT ALREADY INITIALIZED — SKILL.md Step 2 (init/import) and Step 3 (template) are DONE.\n"
-        "Do NOT run project_manager.py, do NOT list_dir/read skills/ppt-master/templates/brands/*, do NOT copy brand files.\n"
+        "PROJECT ALREADY INITIALIZED — Step 2 (init/import) and Step 3 (template) are DONE.\n"
+        "Do NOT run project_manager.py init/import-sources, do NOT list_dir/read skills/ppt-master/templates/brands/*, do NOT copy brand files.\n"
         f"  project_path = {pp}\n"
         f"  canvas       = {canvas} (viewBox {viewbox})\n"
         f"  sources/     = {sources_s}\n"
         f"  brand        = {brand_s}\n"
         "Path rules: use absolute /app/... paths. (/projects/... is auto-mapped to /app/projects/... but never write outside <project_path>.)\n"
         "Command cheat-sheet (run_script, script path relative to /app, args as array):\n"
-        '  icons   : skills/ppt-master/scripts/icon_sync.py  [<project_path>, "tabler-outline/chart-bar", "tabler-outline/users", ...]  '
-        "# ONE batch call with ALL icons you want (guess Tabler names; 12-20 is fine). Unknown names are auto-resolved to the closest "
-        "existing icon and reported as 'resolved' - never list_dir the icon library, never re-run to hunt.\n"
-        "  images  : skills/ppt-master/scripts/analyze_images.py [<project_path>/images]   (only if images/ has files)\n"
-        '  gen img : skills/ppt-master/scripts/image_gen.py ["--manifest", "<project_path>/images/image_prompts.json"]   (only if confirmed image_usage includes ai)\n'
-        "  qc      : skills/ppt-master/scripts/svg_quality_checker.py [<project_path>]\n"
-        "  finalize: skills/ppt-master/scripts/finalize_svg.py [<project_path>]\n"
-        "Start now: ONE read_file(paths=[references/strategist.md, templates/design_spec_reference.md]) -> confirm_gate -> "
-        "write design_spec.md + spec_lock.md in the same turn -> ONE icon_sync batch -> (images) -> generate_slides_batch. "
-        "The STRATEGIST CATALOG below replaces spec_lock_reference.md and the 4 _index.md files - do NOT read them.\n\n"
+        "  source_to_md: skills/ppt-master/scripts/source_to_md.py [<file_or_url>]   (only if sources/ has raw binary files needing conversion)\n"
+        '  icon search : skills/ppt-master/scripts/icon_sync.py ["search", "<term>", "--library", "tabler-outline"]\n'
+        '  icons sync  : skills/ppt-master/scripts/icon_sync.py [<project_path>, "tabler-outline/chart-bar", "tabler-outline/users", ...]  '
+        "# ONE batch call with ALL icons you want (12-20 is fine). Unknown names are auto-resolved and reported - never list_dir templates/icons.\n"
+        "  validate    : skills/ppt-master/scripts/project_manager.py [\"validate\", <project_path>]   (run right after writing design_spec.md + spec_lock.md)\n"
+        "  images      : skills/ppt-master/scripts/analyze_images.py [<project_path>/images]   (only if images/ has files)\n"
+        '  gen img     : skills/ppt-master/scripts/image_gen.py ["--manifest", "<project_path>/images/image_prompts.json"]   (only if confirmed image_usage includes ai)\n'
+        '  calibrate   : skills/ppt-master/scripts/text_measure.py ["calibrate", <project_path>, "--outline"]   (optional before generate_slides_batch)\n'
+        '  qc          : skills/ppt-master/scripts/svg_quality_checker.py [<project_path>, "--canonical-authoring", "--stage", "final", "--json"]\n'
+        "  finalize    : skills/ppt-master/scripts/finalize_svg.py [<project_path>]\n"
+        "Start now: ONE read_file(paths=[references/strategist.md, references/plan-core.md, templates/design_spec_reference.md]) -> confirm_gate -> "
+        "write design_spec.md + spec_lock.md in the same turn -> project_manager.py validate -> ONE icon_sync batch -> (images) -> generate_slides_batch. "
+        "The STRATEGIST CATALOG below replaces spec_lock_reference.md and the _index.md files - do NOT read them.\n\n"
         + image_models_block()
         + "\n"
         + build_strategist_catalog()

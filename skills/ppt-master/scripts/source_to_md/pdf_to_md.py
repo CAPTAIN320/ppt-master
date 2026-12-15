@@ -5,12 +5,17 @@ Uses PyMuPDF to extract PDF text content and convert to Markdown format.
 Supports heading levels, bold, italic, and list detection.
 """
 
+from __future__ import annotations
+
 import argparse
 import hashlib
+import io
 import json
+import math
 import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from collections import Counter
 
@@ -19,14 +24,22 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from console_encoding import configure_utf8_stdio  # noqa: E402
+from _batch import run_path_batch  # noqa: E402
+from _conversion_profile import write_conversion_profile_best_effort  # noqa: E402
 
 configure_utf8_stdio()
 
-try:
-    import fitz  # PyMuPDF
-except ImportError:
-    print("[ERROR] PyMuPDF not installed. Run: pip install PyMuPDF", file=sys.stderr)
-    sys.exit(1)
+# Help must not depend on the optional conversion packages: a stdlib-only
+# interpreter still gets the argparse usage (docs/rules/code-style.md §4).
+_HELP_REQUESTED = __name__ == "__main__" and any(
+    arg in {"-h", "--help"} for arg in sys.argv[1:]
+)
+if not _HELP_REQUESTED:
+    try:
+        import fitz  # PyMuPDF
+    except ImportError:
+        print("[ERROR] PyMuPDF not installed. Run: pip install PyMuPDF", file=sys.stderr)
+        sys.exit(1)
 
 FONT_BODY_SIZE = 12
 FONT_H1_SIZE = 24
@@ -34,6 +47,7 @@ FONT_H2_SIZE = 18
 FONT_H3_SIZE = 14
 HEADER_FOOTER_SAMPLE_LIMIT = 40
 HEADER_FOOTER_EDGE_SAMPLE_SIZE = 20
+HEADER_FOOTER_BAND_RATIO = 0.15
 CONTROL_CHARS_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
 
 
@@ -122,6 +136,10 @@ def get_heading_level(size: float, size_map: dict, text: str = "",
     if len(text) > 80:
         return 0
 
+    # Exclusion: a bullet-led line is a list item, whatever its glyph size
+    if text[:1] in _BULLET_GLYPHS:
+        return 0
+
     # Exclusion: complete sentences ending with punctuation
     sentence_endings = '.。!！?？'
     if text and text[-1] in sentence_endings:
@@ -174,12 +192,77 @@ def format_span_text(text: str, flags: int) -> str:
     return text
 
 
+# Bullet glyphs a PDF sets as their own span; ``·`` (U+00B7) is common in
+# fact sheets, and a stray control character often follows the glyph.
+_BULLET_GLYPHS = '•●○◦▪▸►·‧∙・'
+
+
+def is_bullet_glyph_span(text: str) -> bool:
+    """Return whether a span holds only a bullet glyph (plus spaces / control characters)."""
+    stripped = re.sub(r'[\s\x00-\x1f]+', '', text)
+    return len(stripped) == 1 and stripped in _BULLET_GLYPHS
+
+
+# Below this many extracted text characters per page the PDF has no usable
+# text layer; a scan renders as one image per page and nothing else.
+SCANNED_PDF_TEXT_CHARS_PER_PAGE = 40
+
+
+def scanned_pdf_warnings(markdown: str, page_count: int, image_count: int) -> list[str]:
+    """Return a warning when the Markdown holds page images but almost no text.
+
+    ``[Done] Success`` with an empty Markdown body is worse than a failure:
+    a downstream reader takes the file as the converted source and concludes
+    the document has no usable content. The check counts text outside image
+    references and page comments against the page count.
+    """
+    if page_count <= 0:
+        return []
+    text_lines = [
+        line for line in markdown.splitlines()
+        if line.strip() and not line.lstrip().startswith(("![", "<!--"))
+    ]
+    text_chars = sum(len(line.strip()) for line in text_lines)
+    if text_chars >= SCANNED_PDF_TEXT_CHARS_PER_PAGE * page_count:
+        return []
+    if image_count < max(1, page_count // 2):
+        return []
+    return [
+        f"scanned PDF: {text_chars} text characters over {page_count} pages, "
+        f"{image_count} page images; no text layer was extracted, so the "
+        "clauses exist only inside the images (OCR or a text-layer copy is needed)"
+    ]
+
+
+# Two alef forms before a lam ("اإلحصاءات" for "الإحصاءات") is a lam-alef
+# ligature decomposed in the wrong order; well-formed Arabic practically
+# never has it. A run of tatweel marks where glyphs were dropped.
+_BROKEN_LAM_ALEF_RE = re.compile("[\u0627\u0623\u0625\u0622][\u0627\u0623\u0625\u0622]\u0644")
+
+
+def arabic_text_layer_warnings(markdown: str) -> list[str]:
+    """Warn when an Arabic text layer came out in visual order or lost glyphs."""
+    arabic = len(re.findall("[\u0600-\u06ff]", markdown))
+    if arabic < 200:
+        return []
+    broken = len(_BROKEN_LAM_ALEF_RE.findall(markdown))
+    tatweel = markdown.count("\u0640")
+    if broken < 5 and tatweel < arabic // 20:
+        return []
+    return [
+        f"Arabic text layer looks damaged: {broken} reversed lam-alef "
+        f"sequences and {tatweel} tatweel marks in {arabic} Arabic letters; "
+        "words, table cells, and numbers may be out of order or missing "
+        "letters, so check every figure against the PDF itself"
+    ]
+
+
 def detect_list_item(text: str) -> tuple:
     """Detect if the text is a list item. Returns (is_list, list_type, content)."""
     text = text.strip()
 
     ul_patterns = [
-        (r'^[•●○◦▪▸►]\s*', '-'),
+        (rf'^[{_BULLET_GLYPHS}][\s\x00-\x1f]*', '-'),
         (r'^[-–—]\s+', '-'),
         (r'^\*\s+', '-'),
     ]
@@ -188,7 +271,12 @@ def detect_list_item(text: str) -> tuple:
         if match:
             return (True, 'ul', marker + ' ' + text[match.end():])
 
-    ol_pattern = r'^(\d+)[.、)]\s*'
+    # ``83.2%`` at the start of a line is a decimal, not item 83: after a
+    # dot the marker must not be followed by another digit. ``1. 1 职业名称``
+    # (a clause number set with a space, as Chinese standards do) is a
+    # heading path, not item 1 with the text "1 职业名称": a short digit group
+    # right after the marker, followed by a space or CJK, keeps the line as is.
+    ol_pattern = r'^(\d+)(?:[、)]|\.(?!\d)(?!\s*\d{1,2}(?:\.\s*\d+)*[\s\u4e00-\u9fff]))\s*'
     match = re.match(ol_pattern, text)
     if match:
         num = match.group(1)
@@ -213,16 +301,32 @@ def remove_page_footer(text: str) -> str:
     return text.rstrip()
 
 
-def detect_headers_footers(doc: fitz.Document, threshold_ratio: float = 0.6) -> set[str]:
+def _header_footer_band(
+    bbox: fitz.Rect, page_rect: fitz.Rect, display_matrix: fitz.Matrix,
+) -> str | None:
+    """Classify fully contained display-edge text; keep boundary-crossing text."""
+    bbox = bbox * display_matrix
+    band_height = page_rect.height * HEADER_FOOTER_BAND_RATIO
+    if page_rect.y0 <= bbox.y0 and bbox.y1 <= page_rect.y0 + band_height:
+        return "header"
+    if page_rect.y1 - band_height <= bbox.y0 and bbox.y1 <= page_rect.y1:
+        return "footer"
+    return None
+
+
+def detect_headers_footers(
+    doc: fitz.Document, threshold_ratio: float = 0.6,
+) -> tuple[set[str], set[str]]:
     """
     Detect headers and footers statistically.
 
     Principle: Headers and footers typically appear at fixed positions (top or bottom)
     on each page with the same content. We collect top and bottom text from all pages,
     and if certain text appears more frequently than the threshold, it is treated as noise.
+    Return header and footer noise separately so filtering stays in the matching band.
     """
     if len(doc) < 3:
-        return set()
+        return set(), set()
 
     headers = []
     footers = []
@@ -237,12 +341,6 @@ def detect_headers_footers(doc: fitz.Document, threshold_ratio: float = 0.6) -> 
 
     for i in pages_to_scan:
         page = doc[i]
-        rect = page.rect
-        h = rect.height
-
-        # Define top and bottom regions (15% each)
-        top_rect = fitz.Rect(0, 0, rect.width, h * 0.15)
-        bottom_rect = fitz.Rect(0, h * 0.85, rect.width, h)
 
         # Extract text blocks
         blocks = page.get_text("blocks")
@@ -252,24 +350,46 @@ def detect_headers_footers(doc: fitz.Document, threshold_ratio: float = 0.6) -> 
             if not text:
                 continue
 
-            # Simple spatial determination
-            if b_rect.intersects(top_rect):
+            band = _header_footer_band(b_rect, page.rect, page.rotation_matrix)
+            if band == "header":
                 headers.append(text)
-            elif b_rect.intersects(bottom_rect):
+            elif band == "footer":
                 footers.append(text)
 
     # Count frequencies
-    noise_texts = set()
+    header_noise = set()
+    footer_noise = set()
     total_scanned = len(pages_to_scan)
 
-    for collection in [headers, footers]:
+    for collection, noise_texts in [(headers, header_noise), (footers, footer_noise)]:
         counter = Counter(collection)
         for text, count in counter.items():
             # if text appears in > 60% of scanned pages, mark as noise
             if count / total_scanned > threshold_ratio:
                 noise_texts.add(text)
 
-    return noise_texts
+    return header_noise, footer_noise
+
+
+def _is_hangul(char: str) -> bool:
+    return "\uac00" <= char <= "\ud7a3" or "\u1100" <= char <= "\u11ff" or "\u3130" <= char <= "\u318f"
+
+
+def join_wrapped_text(head: str, tail: str) -> str:
+    """Join two wrapped PDF lines.
+
+    Chinese and Japanese wrap between characters, so a break between wide
+    characters takes no space; Korean spaces its words and wraps at them, so
+    a break touching Hangul keeps one.
+    """
+    if (
+        head and tail
+        and unicodedata.east_asian_width(head[-1]) in {"W", "F"}
+        and unicodedata.east_asian_width(tail[0]) in {"W", "F"}
+        and not (_is_hangul(head[-1]) or _is_hangul(tail[0]))
+    ):
+        return head + tail
+    return f"{head} {tail}"
 
 
 def merge_adjacent_headings(elements: list) -> list:
@@ -309,6 +429,8 @@ def merge_adjacent_headings(elements: list) -> list:
             next_el = elements[j]
             if next_el.get("type") != 0 or not next_el.get("is_heading"):
                 break
+            if el.get("is_footer") or next_el.get("is_footer"):
+                break
 
             next_match = re.match(r'^(#{1,6})\s+(.+)$', next_el["content"])
             if not next_match or next_match.group(1) != level:
@@ -320,7 +442,7 @@ def merge_adjacent_headings(elements: list) -> list:
                 break
 
             # Merge
-            title_text += " " + next_text
+            title_text = join_wrapped_text(title_text, next_text)
             j += 1
 
         # Create merged element
@@ -337,6 +459,9 @@ MIN_IMAGE_PIXELS = 100       # Minimum pixel dimension (width AND height)
 MIN_IMAGE_AREA = 30000       # Minimum pixel area (e.g. 200x150)
 MIN_IMAGE_BYTES = 2048       # Minimum image data size (2KB)
 MIN_PAGE_RATIO = 0.05        # Minimum render size relative to page (5%)
+MIN_VISIBLE_IMAGE_WIDTH = 40
+MIN_VISIBLE_IMAGE_HEIGHT = 40
+MIN_VISIBLE_IMAGE_AREA_RATIO = 0.01
 MAX_ASPECT_RATIO = 12        # Maximum aspect ratio (filters decorative bars)
 MAX_LOW_INFO_BPP = 0.08      # Bytes-per-pixel threshold for low-info images
 MAX_LOW_INFO_AREA = 500000   # Area threshold: only apply bpp filter below this
@@ -357,6 +482,23 @@ MAX_VECTOR_BACKGROUND_AREA_RATIO = 1.9
 FIGURE_CAPTION_RE = re.compile(r'^(?:Figure|Fig\.?)\s*\d+\s*[:.|｜]', re.IGNORECASE)
 
 
+TABLE_CAPTION_RE = re.compile(
+    r'^\u8868\s*\d+(?:\.\d+)*\s+(?!(?:\u7684|\u5217\u793a|\u6240\u793a|\u4e3a)).+'
+)
+TABLE_REFERENCE_PROSE_RE = re.compile(
+    r'^\u8868\s*\d+(?:\.\d+)*\s*(?:\u7684|\u5217\u793a|\u6240\u793a|\u4e3a)'
+)
+SECTION_HEADING_RE = re.compile(r'^\d+(?:\.\d+){1,3}\s+\S')
+NUMBER_RE = re.compile(r'[-+]?\d+(?:\.\d+)?')
+MODEL_COLUMN_RE = re.compile(r'^[（(]\d+[）)]$')
+TABLE_NOTE_PREFIX = '\u6ce8'
+TABLE_CONTINUATION_Y_RATIO = 0.88
+# A printed page number left between split table parts; trusted only next to a
+# ``<!-- Page N -->`` marker, never on its own.
+PRINTED_PAGE_NUMBER_RE = re.compile(r'\d{1,4}')
+TABLE_SCAN_BOTTOM_RATIO = 0.92
+
+
 def should_keep_image(
     block: dict[str, object],
     page_rect: fitz.Rect,
@@ -373,31 +515,41 @@ def should_keep_image(
         Whether the image should be kept in the Markdown output.
     """
     w, h = block.get("width", 0), block.get("height", 0)
+    bbox = block.get("bbox", (0, 0, 0, 0))
+    render_w = bbox[2] - bbox[0]
+    render_h = bbox[3] - bbox[1]
+    page_area = page_rect.width * page_rect.height
+    render_area_ratio = (render_w * render_h) / page_area if page_area > 0 else 0
+    visibly_placed = (
+        render_w >= MIN_VISIBLE_IMAGE_WIDTH
+        and render_h >= MIN_VISIBLE_IMAGE_HEIGHT
+        and render_area_ratio >= MIN_VISIBLE_IMAGE_AREA_RATIO
+    )
 
     # Pixel dimension filter
-    if w < MIN_IMAGE_PIXELS or h < MIN_IMAGE_PIXELS:
+    if not visibly_placed and (w < MIN_IMAGE_PIXELS or h < MIN_IMAGE_PIXELS):
         return False
 
     # Pixel area filter
     area = w * h
-    if area < MIN_IMAGE_AREA:
+    if not visibly_placed and area < MIN_IMAGE_AREA:
         return False
 
     image_data = block.get("image", b"")
-    if len(image_data) < MIN_IMAGE_BYTES:
+    if not visibly_placed and len(image_data) < MIN_IMAGE_BYTES:
         return False
 
-    # Deduplicate: skip images with identical content (e.g. repeated backgrounds)
+    # Deduplicate tiny repeats, but preserve visibly placed logos / charts on
+    # distinct pages. Academic PDFs often reuse a small logo on title pages.
     if seen_hashes is not None:
-        img_hash = hashlib.md5(image_data).hexdigest()
-        if img_hash in seen_hashes:
+        image_hash = hashlib.md5(image_data)
+        image_hash.update(block.get("mask") or b"")
+        img_hash = image_hash.hexdigest()
+        if img_hash in seen_hashes and not visibly_placed:
             return False
         seen_hashes.add(img_hash)
 
     # Check render size relative to page
-    bbox = block.get("bbox", (0, 0, 0, 0))
-    render_w = bbox[2] - bbox[0]
-    render_h = bbox[3] - bbox[1]
     page_w = page_rect.width
     page_h = page_rect.height
     if page_w > 0 and page_h > 0:
@@ -413,10 +565,38 @@ def should_keep_image(
     # compression ratios (low bytes-per-pixel). Only apply to smaller images
     # to avoid filtering large photos with dark/uniform backgrounds.
     bpp = len(image_data) / area
-    if bpp < MAX_LOW_INFO_BPP and area < MAX_LOW_INFO_AREA:
+    if bpp < MAX_LOW_INFO_BPP and area < MAX_LOW_INFO_AREA and not visibly_placed:
         return False
 
     return True
+
+
+def _image_bytes_with_alpha(block: dict[str, object]) -> tuple[bytes, str]:
+    """Combine a PDF soft mask with its base image, or retain the opaque base."""
+    image_data, ext = block["image"], block["ext"]
+    mask_data = block.get("mask")
+    if not mask_data:
+        return image_data, ext
+    try:
+        from PIL import Image
+    except ImportError:
+        print("[WARN] PDF image SMask was not applied; keeping the opaque base image. "
+              "Install Pillow and rerun conversion to preserve transparency.", file=sys.stderr)
+        return image_data, ext
+    try:
+        with Image.open(io.BytesIO(image_data)) as base, Image.open(io.BytesIO(mask_data)) as mask:
+            rgba = base.convert("RGBA")
+            alpha = mask.convert("L")
+            if alpha.size != rgba.size:
+                alpha = alpha.resize(rgba.size, getattr(Image, "Resampling", Image).NEAREST)
+            rgba.putalpha(alpha)
+            output = io.BytesIO()
+            rgba.save(output, "PNG")
+            return output.getvalue(), "png"
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        print(f"[WARN] PDF image SMask was not applied ({exc}); keeping the opaque base image. "
+              "Re-export the PDF with a valid grayscale mask and rerun conversion.", file=sys.stderr)
+        return image_data, ext
 
 
 def _clip_rect_to_page(rect: fitz.Rect, page_rect: fitz.Rect) -> fitz.Rect:
@@ -624,6 +804,666 @@ def clean_text(text: str) -> str:
     return '\n'.join(cleaned_lines)
 
 
+def _extract_text_lines(page: fitz.Page) -> list[tuple[fitz.Rect, str]]:
+    """Return text lines with their page rectangles in reading order."""
+    lines = []
+    for block in page.get_text("dict")["blocks"]:
+        if block.get("type") != 0:
+            continue
+        for line in block["lines"]:
+            text = "".join(span["text"] for span in line["spans"]).strip()
+            if text:
+                lines.append((fitz.Rect(line["bbox"]), text))
+    return sorted(lines, key=lambda item: (item[0].y0, item[0].x0))
+
+
+def _is_table_caption(text: str) -> bool:
+    """Return whether a line is a real table caption, not prose citing a table."""
+    return bool(TABLE_CAPTION_RE.match(text.strip()))
+
+
+def _caption_table_start_y(
+    caption_rect: fitz.Rect,
+    lines: list[tuple[fitz.Rect, str]],
+) -> float:
+    """Start below a caption and its adjacent English translation line."""
+    start_y = caption_rect.y1 + 1
+    for rect, text in lines:
+        if rect.y0 < caption_rect.y1 - 1 or rect.y0 > caption_rect.y1 + 35:
+            continue
+        if text.startswith("Table"):
+            start_y = max(start_y, rect.y1 + 1)
+    return start_y
+
+
+def _looks_like_numeric_table_line(text: str) -> bool:
+    """Detect long data rows so they are not mistaken for prose boundaries."""
+    numbers = NUMBER_RE.findall(text)
+    if len(numbers) >= 3:
+        return True
+    tokens = [token for token in re.split(r'\s+', text.strip()) if token]
+    return len(tokens) >= 4 and len(numbers) >= 2
+
+
+def _is_table_region_boundary(
+    rect: fitz.Rect,
+    text: str,
+    page: fitz.Page,
+    start_y: float,
+) -> bool:
+    """Return whether a line likely starts prose after a text-detected table."""
+    text = text.strip()
+    if rect.y0 < start_y + 45:
+        return False
+    if text.startswith(TABLE_NOTE_PREFIX):
+        return True
+    if SECTION_HEADING_RE.match(text):
+        return True
+    if TABLE_REFERENCE_PROSE_RE.match(text):
+        return True
+    if _looks_like_numeric_table_line(text):
+        return False
+
+    width_ratio = rect.width / page.rect.width if page.rect.width > 0 else 0
+    return len(text) >= 26 and width_ratio > 0.52 and rect.x0 < page.rect.width * 0.25
+
+
+def _table_region_bottom(
+    page: fitz.Page,
+    lines: list[tuple[fitz.Rect, str]],
+    start_y: float,
+) -> float:
+    """Find a conservative bottom edge for a caption-guided text table scan."""
+    for rect, text in lines:
+        if rect.y0 <= start_y:
+            continue
+        if _is_table_region_boundary(rect, text, page, start_y):
+            return max(start_y + 20, rect.y0 - 2)
+    return page.rect.height * TABLE_SCAN_BOTTOM_RATIO
+
+
+def _normalize_table_cell(value: object) -> str:
+    """Normalize one extracted table cell for Markdown output."""
+    if value is None:
+        return ""
+    text = CONTROL_CHARS_RE.sub('', str(value))
+    text = re.sub(r'\s*\n\s*', '<br>', text.strip())
+    text = re.sub(r'[ \t]+', ' ', text)
+    return text.replace('|', r'\|')
+
+
+def _clean_table_rows(rows: list[list[object]]) -> list[list[str]]:
+    """Remove empty rows / columns from PyMuPDF table extraction output."""
+    normalized = [[_normalize_table_cell(cell) for cell in row] for row in rows]
+    normalized = [row for row in normalized if any(cell for cell in row)]
+    if not normalized:
+        return []
+
+    max_cols = max(len(row) for row in normalized)
+    padded = [row + [""] * (max_cols - len(row)) for row in normalized]
+    keep_cols = [
+        idx
+        for idx in range(max_cols)
+        if any(row[idx] for row in padded)
+    ]
+    if len(keep_cols) < 2:
+        return []
+    return _postprocess_table_rows([[row[idx] for idx in keep_cols] for row in padded])
+
+
+def _nonempty_cell_indexes(row: list[str]) -> list[int]:
+    """Return indexes of non-empty cells in a row."""
+    return [idx for idx, cell in enumerate(row) if cell]
+
+
+def _merge_label_underscore_rows(rows: list[list[str]]) -> list[list[str]]:
+    """Join rows where PDF extraction split a leading underscore from a label."""
+    merged = []
+    for row in rows:
+        nonempty = _nonempty_cell_indexes(row)
+        if nonempty == [0] and row[0] == "_" and merged and merged[-1][0]:
+            merged[-1][0] = f"_{merged[-1][0]}"
+            continue
+        merged.append(row)
+    return merged
+
+
+def _merge_single_cell_continuations(rows: list[list[str]]) -> list[list[str]]:
+    """Merge wrapped single-cell table rows into the previous row."""
+    merged: list[list[str]] = []
+    for row in rows:
+        nonempty = _nonempty_cell_indexes(row)
+        if (
+            len(nonempty) == 1
+            and nonempty[0] > 0
+            and merged
+            and not MODEL_COLUMN_RE.match(row[nonempty[0]])
+        ):
+            index = nonempty[0]
+            separator = "<br>" if merged[-1][index] else ""
+            merged[-1][index] = f"{merged[-1][index]}{separator}{row[index]}"
+            continue
+        merged.append(row)
+    return merged
+
+
+def _postprocess_table_rows(rows: list[list[str]]) -> list[list[str]]:
+    """Apply Markdown-oriented cleanup to extracted table rows."""
+    rows = _merge_label_underscore_rows(rows)
+    rows = _merge_single_cell_continuations(rows)
+    return rows
+
+
+def _rows_to_markdown(rows: list[list[str]]) -> str:
+    """Convert cleaned table rows to GitHub-flavored Markdown."""
+    if len(rows) < 2:
+        return ""
+    col_count = max(len(row) for row in rows)
+    padded = [row + [""] * (col_count - len(row)) for row in rows]
+    header = padded[0]
+    body = padded[1:]
+    lines = [
+        "|" + "|".join(header) + "|",
+        "|" + "|".join(["---"] * col_count) + "|",
+    ]
+    lines.extend("|" + "|".join(row) + "|" for row in body)
+    return "\n".join(lines)
+
+
+def _extract_table_rows(page: fitz.Page, tab: object) -> list[list[object]]:
+    """Read cells in visual line order, preserving page-text character order."""
+    # Table.extract() may regroup ink-bbox punctuation onto another line and
+    # drop zero-height spaces. Use ordinary page-text bboxes, not table chars.
+    page_lines = [
+        line
+        for block in page.get_text("rawdict", flags=fitz.TEXTFLAGS_TEXT)["blocks"]
+        if block["type"] == 0
+        for line in block["lines"]
+    ]
+    page_lines.sort(key=lambda line: (line["bbox"][1], line["bbox"][0]))
+    lines = [
+        [
+            (char["c"], (char["bbox"][0] + char["bbox"][2]) / 2,
+             (char["bbox"][1] + char["bbox"][3]) / 2)
+            for span in line["spans"] for char in span["chars"]
+        ]
+        for line in page_lines
+    ]
+    rows = []
+    for row in tab.rows:
+        cells = []
+        for cell in row.cells:
+            if cell is None:
+                cells.append(None)
+                continue
+            x0, y0, x1, y1 = cell
+            # Midpoints assign each glyph to one cell even when its font box
+            # crosses a narrow text-strategy row or the adjacent empty band.
+            parts = [
+                "".join(text for text, x, y in line if x0 <= x < x1 and y0 <= y < y1)
+                for line in lines
+            ]
+            cells.append("\n".join(part for part in parts if part.strip()))
+        rows.append(cells)
+    return rows
+
+
+def _table_to_markdown(page: fitz.Page, tab: object) -> str:
+    """Convert a PyMuPDF table object to cleaned Markdown."""
+    try:
+        rows = _extract_table_rows(page, tab)
+    except Exception:
+        return ""
+    return _rows_to_markdown(_clean_table_rows(rows))
+
+
+def _is_valid_table_markdown(markdown: str) -> bool:
+    """Return whether generated Markdown contains a minimally useful table."""
+    return markdown.count("\n") >= 2 and markdown.startswith("|")
+
+
+def _markdown_col_count(markdown: str) -> int:
+    """Return the column count implied by the first Markdown table row."""
+    first_line = markdown.splitlines()[0] if markdown else ""
+    return max(0, first_line.count("|") - 1)
+
+
+def _append_table_markdown_candidate(
+    candidates: list[dict[str, object]],
+    bbox: fitz.Rect,
+    markdown: str,
+    method: str,
+    replace_narrow: bool = False,
+) -> None:
+    """Append or replace a table candidate after overlap deduplication."""
+    if not _is_valid_table_markdown(markdown):
+        return
+
+    for index, candidate in enumerate(candidates):
+        existing = candidate["bbox"]
+        if not isinstance(existing, fitz.Rect):
+            continue
+        overlap = (bbox & existing).get_area()
+        if overlap <= 0.8 * min(bbox.get_area(), existing.get_area()):
+            continue
+
+        existing_markdown = str(candidate.get("content", ""))
+        can_replace = (
+            replace_narrow
+            and bbox.width > existing.width * 1.4
+            and _markdown_col_count(markdown) >= _markdown_col_count(existing_markdown)
+        )
+        if can_replace:
+            candidates[index] = {
+                "bbox": bbox,
+                "content": markdown,
+                "method": method,
+            }
+        return
+
+    candidates.append({
+        "bbox": bbox,
+        "content": markdown,
+        "method": method,
+    })
+
+
+def _add_table_candidate(
+    candidates: list[dict[str, object]],
+    page: fitz.Page,
+    tab: object,
+    method: str,
+) -> None:
+    """Append a table candidate if it has useful Markdown and is not duplicate."""
+    markdown = _table_to_markdown(page, tab)
+    if not _is_valid_table_markdown(markdown):
+        return
+
+    bbox = fitz.Rect(tab.bbox)
+    _append_table_markdown_candidate(candidates, bbox, markdown, method)
+
+
+ORPHAN_CELL_MAX_CHARS = 24
+ORPHAN_COLUMN_GAP = 12.0
+ORPHAN_ROW_COVERAGE = 0.6
+
+
+def _cluster_orphan_columns(cells: list[tuple[fitz.Rect, str, int]]) -> list[list[int]]:
+    """Group orphan text lines into columns by overlapping x-extents."""
+    ordered = sorted(range(len(cells)), key=lambda idx: cells[idx][0].x0)
+    columns: list[list[int]] = []
+    column_x1 = 0.0
+    for idx in ordered:
+        rect = cells[idx][0]
+        if columns and rect.x0 <= column_x1 + ORPHAN_COLUMN_GAP:
+            columns[-1].append(idx)
+            column_x1 = max(column_x1, rect.x1)
+        else:
+            columns.append([idx])
+            column_x1 = rect.x1
+    return columns
+
+
+def _orphan_side_columns(
+    cells: list[tuple[fitz.Rect, str, int]],
+    row_count: int,
+) -> list[list[str]] | None:
+    """Return per-row cell text for one side of a ruled table, or None."""
+    if not cells:
+        return None
+    covered_rows = {row_index for _rect, _text, row_index in cells}
+    if len(covered_rows) < max(2, math.ceil(row_count * ORPHAN_ROW_COVERAGE)):
+        return None
+    if any(len(text) > ORPHAN_CELL_MAX_CHARS for _rect, text, _row in cells):
+        return None
+
+    columns = _cluster_orphan_columns(cells)
+    table: list[list[str]] = [["" for _ in columns] for _ in range(row_count)]
+    for col_index, members in enumerate(columns):
+        for idx in sorted(members, key=lambda item: cells[item][0].x0):
+            rect, text, row_index = cells[idx]
+            current = table[row_index][col_index]
+            table[row_index][col_index] = f"{current} {text}".strip() if current else text
+    return table
+
+
+def _extend_ruled_table(
+    page: fitz.Page,
+    tab: object,
+    lines: list[tuple[fitz.Rect, str]],
+) -> tuple[fitz.Rect, str] | None:
+    """Re-attach columns that sit outside a partially ruled table's borders.
+
+    Statistical bulletins often rule only the middle columns; PyMuPDF then
+    returns a narrow table and the label and change columns fall out as loose
+    text. Text lines that share a row band with the table but lie fully to its
+    left or right are clustered into extra columns and prepended/appended.
+    """
+    try:
+        raw_rows = _extract_table_rows(page, tab)
+        row_rects = [fitz.Rect(row.bbox) for row in tab.rows]
+    except Exception:
+        return None
+    if len(raw_rows) < 2 or len(row_rects) != len(raw_rows):
+        return None
+
+    table_rect = fitz.Rect(tab.bbox)
+    left: list[tuple[fitz.Rect, str, int]] = []
+    right: list[tuple[fitz.Rect, str, int]] = []
+    for rect, text in lines:
+        if rect.y1 < table_rect.y0 - 2 or rect.y0 > table_rect.y1 + 2:
+            continue
+        center_y = (rect.y0 + rect.y1) / 2
+        row_index = next(
+            (
+                idx for idx, row_rect in enumerate(row_rects)
+                if row_rect.y0 - 2 <= center_y <= row_rect.y1 + 2
+            ),
+            None,
+        )
+        if row_index is None:
+            continue
+        if rect.x1 <= table_rect.x0 + 1:
+            left.append((rect, text, row_index))
+        elif rect.x0 >= table_rect.x1 - 1:
+            right.append((rect, text, row_index))
+        elif not (table_rect.x0 <= rect.x0 and rect.x1 <= table_rect.x1):
+            return None
+
+    left_cols = _orphan_side_columns(left, len(raw_rows))
+    right_cols = _orphan_side_columns(right, len(raw_rows))
+    if left_cols is None and right_cols is None:
+        return None
+
+    rows: list[list[object]] = []
+    for idx, row in enumerate(raw_rows):
+        merged: list[object] = []
+        if left_cols is not None:
+            merged.extend(left_cols[idx])
+        merged.extend(row)
+        if right_cols is not None:
+            merged.extend(right_cols[idx])
+        rows.append(merged)
+
+    markdown = _rows_to_markdown(_clean_table_rows(rows))
+    if not _is_valid_table_markdown(markdown):
+        return None
+
+    bbox = fitz.Rect(table_rect)
+    for rect, _text, _row in (left if left_cols is not None else []) + (right if right_cols is not None else []):
+        bbox |= rect
+    return bbox, markdown
+
+
+def _merge_word_runs(words: list[tuple]) -> list[dict[str, object]]:
+    """Group PyMuPDF words into row-level text runs."""
+    rows: list[list[tuple]] = []
+    for word in sorted(words, key=lambda item: (item[1], item[0])):
+        if not rows or abs(rows[-1][0][1] - word[1]) > 4:
+            rows.append([word])
+        else:
+            rows[-1].append(word)
+
+    runs = []
+    for row in rows:
+        row_runs = []
+        for word in sorted(row, key=lambda item: item[0]):
+            x0, y0, x1, y1, text = word[:5]
+            if row_runs and x0 - row_runs[-1]["x1"] <= 8:
+                row_runs[-1]["x1"] = x1
+                row_runs[-1]["y0"] = min(row_runs[-1]["y0"], y0)
+                row_runs[-1]["y1"] = max(row_runs[-1]["y1"], y1)
+                row_runs[-1]["text"] = f"{row_runs[-1]['text']} {text}"
+            else:
+                row_runs.append({
+                    "x0": x0,
+                    "y0": y0,
+                    "x1": x1,
+                    "y1": y1,
+                    "text": text,
+                })
+        runs.extend(row_runs)
+    return runs
+
+
+def _cluster_word_columns(runs: list[dict[str, object]]) -> list[float]:
+    """Infer stable table columns from word-run centers."""
+    centers = sorted((float(run["x0"]) + float(run["x1"])) / 2 for run in runs)
+    columns: list[float] = []
+    for center in centers:
+        if not columns or abs(center - columns[-1]) > 14:
+            columns.append(center)
+        else:
+            columns[-1] = (columns[-1] + center) / 2
+    return columns
+
+
+def _word_runs_to_rows(
+    runs: list[dict[str, object]],
+    columns: list[float],
+) -> list[list[str]]:
+    """Place word runs into inferred columns and return table rows."""
+    row_groups: list[list[dict[str, object]]] = []
+    for run in sorted(runs, key=lambda item: (float(item["y0"]), float(item["x0"]))):
+        if not row_groups or abs(float(row_groups[-1][0]["y0"]) - float(run["y0"])) > 4:
+            row_groups.append([run])
+        else:
+            row_groups[-1].append(run)
+
+    rows = []
+    for group in row_groups:
+        row = [""] * len(columns)
+        for run in group:
+            center = (float(run["x0"]) + float(run["x1"])) / 2
+            col_index = min(range(len(columns)), key=lambda idx: abs(columns[idx] - center))
+            text = _normalize_table_cell(run["text"])
+            row[col_index] = f"{row[col_index]} {text}".strip() if row[col_index] else text
+        rows.append(row)
+    return rows
+
+
+def _words_to_markdown_table(
+    page: fitz.Page,
+    clip: fitz.Rect,
+) -> tuple[fitz.Rect, str] | None:
+    """Build a simple table from word coordinates inside a clipped region."""
+    words = page.get_text("words", clip=clip)
+    if len(words) < 6:
+        return None
+
+    runs = _merge_word_runs(words)
+    if len(runs) < 6:
+        return None
+
+    columns = _cluster_word_columns(runs)
+    if len(columns) < 3:
+        return None
+
+    rows = _word_runs_to_rows(runs, columns)
+    cleaned_rows = _clean_table_rows(rows)
+    markdown = _rows_to_markdown(cleaned_rows)
+    if not _is_valid_table_markdown(markdown):
+        return None
+
+    x0 = min(float(run["x0"]) for run in runs)
+    y0 = min(float(run["y0"]) for run in runs)
+    x1 = max(float(run["x1"]) for run in runs)
+    y1 = max(float(run["y1"]) for run in runs)
+    return fitz.Rect(x0, y0, x1, y1), markdown
+
+
+def _find_tables_in_clip(
+    page: fitz.Page,
+    clip: fitz.Rect,
+) -> list[object]:
+    """Find text-strategy tables inside a clipped page region."""
+    if clip.height < 20 or clip.width < 80:
+        return []
+    try:
+        return list(page.find_tables(strategy="text", clip=clip))
+    except Exception:
+        return []
+
+
+def find_page_tables(
+    page: fitz.Page,
+    include_top_continuation: bool = False,
+) -> tuple[list[dict[str, object]], bool]:
+    """Find line-detected tables plus caption-guided text tables on one page."""
+    if page.rotation in (90, 270):
+        if not page.get_contents():
+            return [], False
+        # Keep cells and ordinary text in the same visual coordinate frame.
+        # Detect on a native, unrotated copy so find_tables cannot change the
+        # source CropBox; map only the final bboxes back for prose exclusion.
+        with fitz.open() as source, fitz.open() as normalized:
+            source.insert_pdf(page.parent, from_page=page.number, to_page=page.number)
+            source[0].set_rotation(0)
+            visual_page = normalized.new_page(width=page.rect.width, height=page.rect.height)
+            visual_page.show_pdf_page(visual_page.rect, source, 0, rotate=-page.rotation)
+            candidates, continues = find_page_tables(visual_page, include_top_continuation)
+            for candidate in candidates:
+                candidate["bbox"] = candidate["bbox"] * page.derotation_matrix
+            return candidates, continues
+
+    candidates: list[dict[str, object]] = []
+    lines = _extract_text_lines(page)
+    try:
+        for tab in page.find_tables():
+            extended = _extend_ruled_table(page, tab, lines)
+            if extended is None:
+                _add_table_candidate(candidates, page, tab, "lines")
+                continue
+            bbox, markdown = extended
+            _append_table_markdown_candidate(candidates, bbox, markdown, "lines+text")
+    except Exception:
+        pass
+
+    for rect, text in lines:
+        if not _is_table_caption(text):
+            continue
+        start_y = _caption_table_start_y(rect, lines)
+        bottom_y = _table_region_bottom(page, lines, start_y)
+        clip = fitz.Rect(0, start_y, page.rect.width, bottom_y)
+        for tab in _find_tables_in_clip(page, clip):
+            _add_table_candidate(candidates, page, tab, "caption-text")
+        word_table = _words_to_markdown_table(page, clip)
+        if word_table:
+            bbox, markdown = word_table
+            _append_table_markdown_candidate(
+                candidates,
+                bbox,
+                markdown,
+                "caption-words",
+                replace_narrow=True,
+            )
+
+    if include_top_continuation:
+        start_y = page.rect.height * 0.08
+        bottom_y = _table_region_bottom(page, lines, start_y)
+        clip = fitz.Rect(0, start_y, page.rect.width, bottom_y)
+        for tab in _find_tables_in_clip(page, clip):
+            _add_table_candidate(candidates, page, tab, "continuation-text")
+        word_table = _words_to_markdown_table(page, clip)
+        if word_table:
+            bbox, markdown = word_table
+            _append_table_markdown_candidate(
+                candidates,
+                bbox,
+                markdown,
+                "continuation-words",
+                replace_narrow=True,
+            )
+
+    candidates.sort(key=lambda candidate: candidate["bbox"].y0)
+    table_continues = any(
+        isinstance(candidate["bbox"], fitz.Rect)
+        and candidate["bbox"].y1 >= page.rect.height * TABLE_CONTINUATION_Y_RATIO
+        for candidate in candidates
+    )
+    return candidates, table_continues
+
+
+def _is_markdown_table_line(line: str) -> bool:
+    """Return whether a Markdown line belongs to a pipe table."""
+    return line.startswith("|")
+
+
+def _is_markdown_separator_line(line: str) -> bool:
+    """Return whether a Markdown table line is the separator row."""
+    cells = [cell.strip() for cell in line.strip("|").split("|")]
+    return bool(cells) and all(cell and set(cell) <= {"-", ":"} for cell in cells)
+
+
+def _compatible_table_headers(first: list[str], second: list[str]) -> bool:
+    """Return whether two Markdown table blocks have the same flattened header."""
+    if len(first) < 2 or len(second) < 2:
+        return False
+    if not _is_markdown_separator_line(first[1]) or not _is_markdown_separator_line(second[1]):
+        return False
+    return first[0] == second[0] and _markdown_col_count(first[0]) > 2
+
+
+def _is_page_marker(text: str) -> bool:
+    """Return whether a stripped line is the converter's page-break marker."""
+    return text.startswith("<!-- Page ") and text.endswith("-->")
+
+
+def _is_table_continuation_gap(lines: list[str]) -> bool:
+    """Return whether only page-break furniture separates two table parts.
+
+    A bare number is a printed page number only when the gap crosses a
+    ``<!-- Page N -->`` marker; anywhere else it is content (a quantity, a year).
+    """
+    texts = [line.strip() for line in lines if line.strip()]
+    if not any(_is_page_marker(text) for text in texts):
+        return not texts
+    return all(
+        _is_page_marker(text) or PRINTED_PAGE_NUMBER_RE.fullmatch(text)
+        for text in texts
+    )
+
+
+def _read_markdown_table_block(lines: list[str], start: int) -> tuple[list[str], int]:
+    """Read a contiguous Markdown table block from ``start``."""
+    end = start
+    while end < len(lines) and _is_markdown_table_line(lines[end]):
+        end += 1
+    return lines[start:end], end
+
+
+def merge_markdown_continuation_tables(markdown: str) -> str:
+    """Merge split cross-page Markdown tables with repeated headers."""
+    lines = markdown.splitlines()
+    result = []
+    index = 0
+
+    while index < len(lines):
+        if not _is_markdown_table_line(lines[index]):
+            result.append(lines[index])
+            index += 1
+            continue
+
+        table, index = _read_markdown_table_block(lines, index)
+        while True:
+            next_start = index
+            while next_start < len(lines) and not _is_markdown_table_line(lines[next_start]):
+                next_start += 1
+            if next_start >= len(lines) or not _is_table_continuation_gap(lines[index:next_start]):
+                break
+
+            next_table, next_end = _read_markdown_table_block(lines, next_start)
+            if not _compatible_table_headers(table, next_table):
+                break
+
+            table.extend(next_table[2:])
+            index = next_end
+
+        result.extend(table)
+
+    return "\n".join(result)
+
+
 def merge_adjacent_formatting(text: str) -> str:
     """Merge adjacent same-style formatted spans split across PDF tokens.
 
@@ -704,10 +1544,12 @@ def extract_pdf_to_markdown(
           f"H1={size_map.get('h1', 'N/A')}, H2={size_map.get('h2', 'N/A')}, H3={size_map.get('h3', 'N/A')}")
 
     print(f"[INFO] Detecting repeated headers/footers...")
-    noise_texts = detect_headers_footers(doc)
-    if noise_texts:
-        print(f"   Found {len(noise_texts)} repeated noise texts (will be removed):")
-        for t in list(noise_texts)[:3]:
+    header_noise, footer_noise = detect_headers_footers(doc)
+    noise_by_band = {"header": header_noise, "footer": footer_noise, None: set()}
+    repeated_texts = header_noise | footer_noise
+    if repeated_texts:
+        print(f"   Found {len(repeated_texts)} repeated noise texts (will be removed):")
+        for t in list(repeated_texts)[:3]:
             print(f"     - {t[:30]}...")
 
     markdown_content = f"# {title}\n\n"
@@ -722,28 +1564,42 @@ def extract_pdf_to_markdown(
 
     img_count = 0
     image_manifest: list[dict[str, object]] = []
+    previous_table_continues = False
 
     for page_num, page in enumerate(doc, 1):
         if page_num > 1:
             # Add page break marker to help LLM understand context segmentation
             markdown_content += f"\n\n<!-- Page {page_num} -->\n\n"
 
-        try:
-            tabs = page.find_tables()
-        except Exception:
-            tabs = []
-
-        tab_rects = [fitz.Rect(t.bbox) for t in tabs]
+        display_rect = page.rect
+        rotation_matrix = page.rotation_matrix
+        crop_position = page.cropbox_position
+        table_candidates, previous_table_continues = find_page_tables(
+            page,
+            include_top_continuation=previous_table_continues,
+        )
+        # Table detection may reset a rotated page's CropBox. Only edge-band
+        # filtering maps subsequent text back to the original displayed page.
+        crop_offset = page.cropbox_position - crop_position
+        display_matrix = fitz.Matrix(1, 0, 0, 1, crop_offset.x, crop_offset.y) * rotation_matrix
+        tab_rects = [
+            candidate["bbox"]
+            for candidate in table_candidates
+            if isinstance(candidate["bbox"], fitz.Rect)
+        ]
 
         page_elements = []
 
-        for tab in tabs:
+        for table in table_candidates:
+            bbox = table["bbox"]
+            if not isinstance(bbox, fitz.Rect):
+                continue
             page_elements.append({
-                "y0": tab.bbox[1],
+                "y0": bbox.y0,
                 "type": 2,
-                "content": tab.to_markdown()
+                "content": table["content"]
             })
-            print(f"  [OK] Found table: P{page_num}")
+            print(f"  [OK] Found table: P{page_num} ({table['method']})")
 
         if render_vector_figures:
             for figure_rect in detect_vector_figure_rects(page, tab_rects):
@@ -773,7 +1629,8 @@ def extract_pdf_to_markdown(
             if block["type"] == 0:
                 # Check if this is noise text to be filtered (whole block match)
                 block_text_full = "".join([span["text"] for line in block["lines"] for span in line["spans"]]).strip()
-                if block_text_full in noise_texts:
+                block_band = _header_footer_band(block_rect, display_rect, display_matrix)
+                if block_text_full in noise_by_band[block_band]:
                     continue
 
                 for line in block["lines"]:
@@ -793,6 +1650,12 @@ def extract_pdf_to_markdown(
 
                         span_size = span["size"]
                         span_flags = span["flags"]
+
+                        # A bullet glyph set in its own larger span must not
+                        # promote the line to a heading; it is a list marker.
+                        if is_bullet_glyph_span(span_text):
+                            formatted_spans.append(span_text)
+                            continue
 
                         line_size = max(line_size, span_size)
                         line_flags |= span_flags
@@ -815,14 +1678,22 @@ def extract_pdf_to_markdown(
                         continue
 
                     # Secondary check: line-level noise match (sometimes blocks are split)
-                    if line_text in noise_texts:
+                    band = _header_footer_band(fitz.Rect(line["bbox"]), display_rect, display_matrix)
+                    if line_text in noise_by_band[band]:
                         continue
+
+                    if band == "footer":
+                        line_text = remove_page_footer(line_text)
+                        if not line_text:
+                            continue
 
                     line_text = merge_adjacent_formatting(line_text)
 
                     heading_level = get_heading_level(line_size, size_map, line_text, line_flags)
 
                     is_list, list_type, list_content = detect_list_item(line_text)
+                    if is_list and not list_content.split(' ', 1)[-1].strip():
+                        continue
 
                     if heading_level > 0:
                         prefix = '#' * heading_level + ' '
@@ -839,7 +1710,8 @@ def extract_pdf_to_markdown(
                         "content": final_text,
                         "is_heading": heading_level > 0,
                         "is_list": is_list,
-                        "is_code": is_code_line
+                        "is_code": is_code_line,
+                        "is_footer": band == "footer",
                     })
 
             elif block["type"] == 1:
@@ -871,13 +1743,15 @@ def extract_pdf_to_markdown(
                     next_el = page_elements[j]
                     if next_el["type"] != 0:
                         break
+                    if el.get("is_footer") or next_el.get("is_footer"):
+                        break
                     if not should_merge_lines({"content": merged_content, "is_heading": False, "is_list": False}, next_el):
                         break
-                    merged_content += " " + next_el["content"]
+                    merged_content = join_wrapped_text(merged_content, next_el["content"])
                     j += 1
                 merged_elements.append({
                     "type": 0,
-                    "content": remove_page_footer(merged_content),
+                    "content": merged_content,
                     "is_heading": False,
                     "is_list": False
                 })
@@ -947,8 +1821,7 @@ def extract_pdf_to_markdown(
                     prev_was_code = False
                 if img_dir:
                     block = el["content"]
-                    ext = block["ext"]
-                    image_data = block["image"]
+                    image_data, ext = _image_bytes_with_alpha(block)
                     safe_filename = filename.replace(" ", "_")
                     image_name = f"{safe_filename}_p{page_num}_{img_count}.{ext}"
                     image_path = img_dir / image_name
@@ -1044,8 +1917,10 @@ def extract_pdf_to_markdown(
         if prev_was_code:
             flush_code_block()
 
+    page_count = len(doc)
     doc.close()
 
+    markdown_content = merge_markdown_continuation_tables(markdown_content)
     markdown_content = CONTROL_CHARS_RE.sub('', markdown_content)
     markdown_content = re.sub(r'\n{3,}', '\n\n', markdown_content)
     markdown_content = markdown_content.strip() + "\n"
@@ -1059,51 +1934,26 @@ def extract_pdf_to_markdown(
                 json.dumps(image_manifest, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
+        warnings = scanned_pdf_warnings(markdown_content, page_count, img_count)
+        warnings += arabic_text_layer_warnings(markdown_content)
+        for warning in warnings:
+            print(f"[WARN] {warning}")
+        profile_path = write_conversion_profile_best_effort(
+            input_path=pdf_path,
+            markdown_path=output_path,
+            converter="pdf_to_md.py",
+            conversion_type="pdf",
+            asset_dir=img_dir,
+            warnings=warnings,
+        )
         print(f"[OK] Saved Markdown to: {output_path}")
+        if profile_path:
+            print(f"   Wrote conversion profile -> {profile_path}")
 
     return markdown_content
 
 
-def process_directory(
-    input_dir: str,
-    output_dir: str | None = None,
-    images: str = "filtered",
-    render_vector_figures: bool = False,
-    vector_figure_dpi: int = VECTOR_FIGURE_DPI,
-) -> None:
-    """Convert all PDFs in a directory to Markdown.
-
-    Args:
-        input_dir: Directory containing PDF files.
-        output_dir: Optional output directory for Markdown files.
-        images: Image extraction mode passed through to each file conversion.
-        render_vector_figures: Rasterize large vector drawing regions as PNGs.
-        vector_figure_dpi: DPI used for rendered vector figure PNGs.
-    """
-    input_path = Path(input_dir)
-
-    if output_dir:
-        output_path = Path(output_dir)
-    else:
-        output_path = input_path
-
-    pdf_files = sorted(input_path.glob('*.pdf'))
-
-    print(f"Found {len(pdf_files)} PDF files")
-
-    for pdf_file in pdf_files:
-        output_file = output_path / (pdf_file.stem + '.md')
-        print(f"Processing: {pdf_file.name}")
-        extract_pdf_to_markdown(
-            str(pdf_file),
-            str(output_file),
-            images=images,
-            render_vector_figures=render_vector_figures,
-            vector_figure_dpi=vector_figure_dpi,
-        )
-
-
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """Run the CLI entry point."""
     parser = argparse.ArgumentParser(
         description='PDF to Markdown converter (with structure detection and LLM optimization)',
@@ -1111,10 +1961,10 @@ def main() -> int:
         epilog='''
 Examples:
   python pdf_to_md.py book.pdf                    # Convert a single file
+  python pdf_to_md.py book.pdf appendix.pdf       # Convert multiple files
+  python pdf_to_md.py ./pdfs -o ./markdown        # Convert PDFs in a directory
   python pdf_to_md.py book.pdf -o output.md      # Specify output file
   python pdf_to_md.py book.pdf --render-vector-figures
-  python pdf_to_md.py ./pdfs                      # Convert all PDFs in directory
-  python pdf_to_md.py ./pdfs -o ./markdown       # Specify output directory
 
 Structure detection features:
   - Auto-detect heading levels (based on font size)
@@ -1126,8 +1976,12 @@ Structure detection features:
 '''
     )
 
-    parser.add_argument('input', help='PDF file or directory containing PDFs')
-    parser.add_argument('-o', '--output', help='Output file or directory')
+    parser.add_argument('inputs', nargs='+', help='PDF file(s) or directories')
+    parser.add_argument(
+        '-o',
+        '--output',
+        help='Output Markdown file for one input, or output directory for multiple inputs/directories',
+    )
     parser.add_argument(
         '--images',
         choices=['all', 'filtered', 'none'],
@@ -1146,33 +2000,23 @@ Structure detection features:
         help=f'DPI for --render-vector-figures output (default: {VECTOR_FIGURE_DPI})',
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    input_path = Path(args.input)
-
-    if input_path.is_file():
-        output = args.output or str(input_path.with_suffix('.md'))
-        extract_pdf_to_markdown(
-            str(input_path),
-            output,
-            images=args.images,
-            render_vector_figures=args.render_vector_figures,
-            vector_figure_dpi=args.vector_figure_dpi,
-        )
-    elif input_path.is_dir():
-        process_directory(
-            str(input_path),
-            args.output,
-            images=args.images,
-            render_vector_figures=args.render_vector_figures,
-            vector_figure_dpi=args.vector_figure_dpi,
-        )
-    else:
-        print(f"Error: File or directory not found: {args.input}")
-        return 1
-
-    return 0
+    return run_path_batch(
+        args.inputs,
+        {'.pdf'},
+        args.output,
+        lambda source, output: bool(
+            extract_pdf_to_markdown(
+                str(source),
+                str(output),
+                images=args.images,
+                render_vector_figures=args.render_vector_figures,
+                vector_figure_dpi=args.vector_figure_dpi,
+            )
+        ),
+    )
 
 
 if __name__ == '__main__':
-    exit(main())
+    raise SystemExit(main())

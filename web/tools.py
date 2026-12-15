@@ -292,43 +292,68 @@ _ICON_SYNONYMS: dict[str, list[str]] = {
     "team": ["users"], "idea": ["bulb"], "global": ["world"], "security": ["shield"],
 }
 _ICON_LIB_ALIASES = {"chunk": "chunk-filled"}
+_ICON_LIBRARIES = ("tabler-outline", "tabler-filled", "chunk-filled", "phosphor-duotone", "simple-icons")
 
 
 def _resolve_missing_icons(project: Path, lib_names: list[str]) -> tuple[dict[str, str], list[str]]:
     """Fuzzy-resolve icon names missing from the library to the nearest existing icon.
 
-    Copies the match into ``<project>/icons/<lib>/`` under BOTH the resolved and
-    the requested filename so ``data-icon="<requested>"`` still resolves at finalize.
+    Searches the requested library first, then falls back across the other
+    bundled v7.1.0 icon libraries if needed. Copies the match into
+    ``<project>/icons/<lib>/`` under BOTH the resolved and the requested
+    filename so ``data-icon="<requested>"`` still resolves at finalize.
     Returns ``(resolved {requested: lib/resolved}, unresolved [requested])``.
     """
     icons_root = REPO_ROOT / "skills" / "ppt-master" / "templates" / "icons"
     resolved: dict[str, str] = {}
     unresolved: list[str] = []
     for raw in lib_names:
+        if raw.startswith("-"):
+            continue
         if "/" in raw:
             lib, _, name = raw.partition("/")
         else:
-            lib, name = "chunk-filled", raw
+            lib, name = "tabler-outline", raw
         lib = _ICON_LIB_ALIASES.get(lib, lib)
         libdir = icons_root / lib
         dst = project / "icons" / lib
-        if not name or not libdir.is_dir() or (libdir / f"{name}.svg").is_file() or (dst / f"{name}.svg").is_file():
+        if not name or (libdir.is_dir() and ((libdir / f"{name}.svg").is_file() or (dst / f"{name}.svg").is_file())):
             continue  # already satisfied by icon_sync (or nothing to resolve against)
-        stems = {f.stem for f in libdir.glob("*.svg")}
-        cands = [c for c in _ICON_SYNONYMS.get(name, []) if c in stems]
-        cands += sorted((x for x in stems if x == name or x.startswith(name + "-")), key=len)
-        cands += sorted((x for x in stems if name in x), key=len)
-        tokens = [t for t in name.split("-") if len(t) > 1]
-        cands += sorted((x for x in stems if any(t in x for t in tokens)), key=len)
-        cands = [c for c in cands if not c.endswith("-off")] or cands
-        if not cands:
+
+        search_libs = [lib] if libdir.is_dir() else []
+        for other in _ICON_LIBRARIES:
+            if other != lib and (icons_root / other).is_dir():
+                search_libs.append(other)
+
+        matched_lib = None
+        best = None
+        for cand_lib in search_libs:
+            cand_dir = icons_root / cand_lib
+            stems = {f.stem for f in cand_dir.glob("*.svg")}
+            if not stems:
+                continue
+            cands = [c for c in _ICON_SYNONYMS.get(name, []) if c in stems]
+            cands += sorted((x for x in stems if x == name or x.startswith(name + "-")), key=len)
+            cands += sorted((x for x in stems if name in x), key=len)
+            tokens = [t for t in name.split("-") if len(t) > 1]
+            cands += sorted((x for x in stems if any(t in x for t in tokens)), key=len)
+            cands = [c for c in cands if not c.endswith("-off")] or cands
+            if cands:
+                matched_lib = cand_lib
+                best = cands[0]
+                break
+        if not best or not matched_lib:
             unresolved.append(raw)
             continue
-        best = cands[0]
-        dst.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(libdir / f"{best}.svg", dst / f"{best}.svg")
-        shutil.copy2(libdir / f"{best}.svg", dst / f"{name}.svg")
-        resolved[raw] = f"{lib}/{best}"
+        src_file = icons_root / matched_lib / f"{best}.svg"
+        dst_dir = project / "icons" / matched_lib
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_file, dst_dir / f"{best}.svg")
+        shutil.copy2(src_file, dst_dir / f"{name}.svg")
+        if matched_lib != lib and libdir.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_file, dst / f"{name}.svg")
+        resolved[raw] = f"{matched_lib}/{best}"
     return resolved, unresolved
 
 
@@ -432,6 +457,13 @@ async def dispatch_tool(
                 "returncode": 0,
             }
 
+        # Intercept svg_editor/server.py — no live-preview daemon in Docker web mode
+        if "svg_editor" in script:
+            return {
+                "output": "[Web UI] svg_editor/server.py is disabled in web mode. The web UI already streams slide_ready previews live.",
+                "returncode": 0,
+            }
+
         script_path = _resolve_path(script)
         allowlist_notes: list[str] = []
         if Path(str(script)).name == "image_gen.py":
@@ -464,7 +496,13 @@ async def dispatch_tool(
         output = "".join(output_lines[-200:])  # last 200 lines to avoid huge tool results
         if allowlist_notes:
             output += "\n" + "\n".join(allowlist_notes) + "\n"
-        if Path(str(script)).name == "icon_sync.py" and returncode != 0 and "[MISSING]" in output and script_args:
+        if (
+            Path(str(script)).name == "icon_sync.py"
+            and returncode != 0
+            and "[MISSING]" in output
+            and script_args
+            and str(script_args[0]) != "search"
+        ):
             try:
                 resolved, unresolved = _resolve_missing_icons(_resolve_path(str(script_args[0])), [str(a) for a in script_args[1:]])
             except Exception as exc:  # never let the helper break the tool

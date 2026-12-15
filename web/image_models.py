@@ -15,14 +15,14 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
-DEFAULT_MODEL = "gpt-image-2"
-DEFAULT_ALLOWED = ("gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image")
+DEFAULT_MODEL = "gpt-image-2.5-sunburst"
+DEFAULT_ALLOWED = ("gpt-image-2.5-sunburst", "gpt-image-2", "gpt-image-2.5-flare", "gemini-3.1-flash-image")
 
 # Neutral one-liners: the LiteLLM config gives no capability description.
 _NOTES = {
-    "gpt-image-2": "default OpenAI image model",
-    "gpt-image-2.5-sunburst": "higher-quality alternate",
-    "gpt-image-2.5-flare": "faster alternate",
+    "gpt-image-2.5-sunburst": "default OpenAI image model (supports transparent backgrounds, xhigh/max quality, reference_image)",
+    "gpt-image-2": "previous OpenAI image model",
+    "gpt-image-2.5-flare": "faster alternate (supports transparent backgrounds)",
     "gemini-3.1-flash-image": "Google alternate",
 }
 
@@ -144,7 +144,8 @@ def image_models_block() -> str:
     if alts:
         lines.append("Allowed alternates: " + "; ".join(f"{m} ({_NOTES.get(m, 'alternate model')})" for m in alts) + ".")
     lines.append(
-        "Leave `model` unset in image_prompts.json items to use the default. Only set a per-item `model` when there is a clear "
+        "Leave `model` unset in image_prompts.json items to use the default. Per-item `\"background\": \"transparent\"` is supported "
+        "on supported models for isolated illustrations/cutouts. Only set a per-item `model` when there is a clear "
         "reason, using ONLY the allowed names; anything else is ignored."
     )
     return "\n".join(lines) + "\n"

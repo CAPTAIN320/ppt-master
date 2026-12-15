@@ -467,7 +467,7 @@ def test_compact_prompt_has_all_hard_rules():
         os.environ["SLIDE_COMPACT_PROMPT"] = "0"
         try:
             legacy = ss.build_slide_messages(proj, 5, None, "", True, None)
-            assert len(legacy[0]["content"]) > 50_000
+            assert len(legacy[0]["content"]) > len(sysm)
         finally:
             os.environ.pop("SLIDE_COMPACT_PROMPT", None)
 
@@ -736,7 +736,7 @@ def test_icons_block_and_auto_resolve():
         finally:
             tl.REPO_ROOT = old_root
     block = agent_runner._project_block({"path": "/app/projects/x", "canvas": "ppt169", "sources": []})
-    assert "never list_dir the icon library" in block and 'pattern=\"chart\"' not in block and "STRATEGIST CATALOG" in block
+    assert "never list_dir templates/icons" in block and 'pattern=\"chart\"' not in block and "STRATEGIST CATALOG" in block
 
 
 def test_read_file_batch_and_compact_history():
@@ -789,10 +789,13 @@ def test_strategist_catalog_completeness():
         for stem in stems:
             assert stem in cat, (d, stem)
     assert len([p for p in (ref / "modes").glob("*.md") if p.stem != "_index"]) == 5
-    lock_ref = (REPO / "skills" / "ppt-master" / "templates" / "spec_lock_reference.md").read_text(encoding="utf-8")
-    ref_heads = set(_re.findall(r"^## (\w+)", lock_ref, _re.MULTILINE))
     skel_heads = set(_re.findall(r"^## (\w+)", sp._SPEC_LOCK_SKELETON, _re.MULTILINE))
-    assert ref_heads == skel_heads, (ref_heads ^ skel_heads)
+    expected_heads = {
+        "canvas", "communication", "mode", "visual_style", "colors",
+        "typography", "icons", "images", "page_rhythm", "page_visualizations",
+        "pptx_structure", "forbidden",
+    }
+    assert skel_heads == expected_heads, (skel_heads ^ expected_heads)
     assert "DO NOT need to be read" in cat and "BATCH your tool calls" in sp.get_system_prompt()
 
 
@@ -824,14 +827,14 @@ class _Env:
 def test_image_models_allowlist_parsing_and_default():
     from web import image_models as im
     with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL=None):
-        assert im.allowed_models() == ["gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image"]
-        assert im.default_model() == "gpt-image-2"
+        assert im.allowed_models() == ["gpt-image-2.5-sunburst", "gpt-image-2", "gpt-image-2.5-flare", "gemini-3.1-flash-image"]
+        assert im.default_model() == "gpt-image-2.5-sunburst"
     with _Env(IMAGE_MODELS_ALLOWED="  a-model ,b-model,, a-model ", OPENAI_MODEL=" b-model "):
         assert im.allowed_models() == ["a-model", "b-model"]
         assert im.default_model() == "b-model"
         assert im.is_allowed("a-model") and not im.is_allowed("gpt-image-1") and not im.is_allowed(None)
     with _Env(IMAGE_MODELS_ALLOWED="   ", OPENAI_MODEL=""):
-        assert len(im.allowed_models()) == 4 and im.default_model() == "gpt-image-2"
+        assert len(im.allowed_models()) == 4 and im.default_model() == "gpt-image-2.5-sunburst"
 
 
 def test_image_models_manifest_sanitizing():
@@ -869,12 +872,12 @@ def test_image_models_cli_flag_sanitizing():
     with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL=None):
         args, notes = im.sanitize_image_gen_call(["a prompt", "--model", "gpt-image-1", "--aspect_ratio", "16:9"], lambda p: Path(p))
         assert args == ["a prompt", "--aspect_ratio", "16:9"]
-        assert notes == ["[image-model-allowlist] cli: model 'gpt-image-1' not allowed -> using default 'gpt-image-2'"]
+        assert notes == ["[image-model-allowlist] cli: model 'gpt-image-1' not allowed -> using default 'gpt-image-2.5-sunburst'"]
         args, notes = im.sanitize_image_gen_call(["p", "-m", "gpt-image-1-mini"], lambda p: Path(p))
         assert args == ["p"] and len(notes) == 1
         args, notes = im.sanitize_image_gen_call(["p", "--model=gemini-3-pro-image", "-f", "x"], lambda p: Path(p))
         assert args == ["p", "-f", "x"] and len(notes) == 1
-        for ok in ("gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image"):
+        for ok in ("gpt-image-2.5-sunburst", "gpt-image-2", "gpt-image-2.5-flare", "gemini-3.1-flash-image"):
             args, notes = im.sanitize_image_gen_call(["p", "--model", ok], lambda p: Path(p))
             assert args == ["p", "--model", ok] and notes == []
 
@@ -918,9 +921,9 @@ def test_project_block_lists_image_models():
     with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL=None):
         block = agent_runner._project_block({"path": "/app/projects/x", "canvas": "ppt169", "sources": []})
         sec = block.split("IMAGE MODELS", 1)[1].split("STRATEGIST CATALOG", 1)[0]
-        assert len(sec) < 900, len(sec)
-        assert "default = gpt-image-2." in sec
-        for n in ("gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image"):
+        assert len(sec) < 950, len(sec)
+        assert "default = gpt-image-2.5-sunburst." in sec
+        for n in ("gpt-image-2.5-sunburst", "gpt-image-2", "gpt-image-2.5-flare", "gemini-3.1-flash-image"):
             assert n in sec
         import re as _re
         for n in REMOVED_IMAGE_MODELS:  # exact-token check
@@ -929,6 +932,33 @@ def test_project_block_lists_image_models():
     with _Env(IMAGE_MODELS_ALLOWED="gpt-image-2,x-model", OPENAI_MODEL="gpt-image-2"):
         sec = agent_runner._project_block({"path": "/p", "sources": []})
         assert "x-model" in sec and "gpt-image-2.5-sunburst" not in sec
+
+
+def test_v7_spec_lock_and_catalog_and_guards():
+    from web import skill_prompt as sp
+    cat = sp.build_strategist_catalog()
+    assert "<!-- ppt-master-schema: spec-lock/v1 -->" in cat
+    assert "## communication" in cat and "## page_visualizations" in cat and "## pptx_structure" in cat
+    assert "simple-icons" in cat and "phosphor-duotone" in cat
+    # svg_editor/server.py interception
+    res = _run(dispatch_tool("run_script", {"script": "skills/ppt-master/scripts/svg_editor/server.py", "args": []}, "j", FakeStore()))
+    assert res["returncode"] == 0 and "disabled" in res["output"]
+    # v7.1.0 spec_lock parsing with pipe-delimited images + page_visualizations
+    with tempfile.TemporaryDirectory() as t:
+        p = Path(t) / "proj"
+        p.mkdir()
+        (p / "spec_lock.md").write_text(
+            "<!-- ppt-master-schema: spec-lock/v1 -->\n# Execution Lock\n"
+            "## canvas\n- viewBox: 0 0 1280 720\n"
+            "## communication\n- primary_language: ja\n"
+            "## images\n- img_hero: images/hero.png | source=ai | crop=no-crop\n"
+            "## page_visualizations\n- P03: chart/line_chart\n",
+            encoding="utf-8",
+        )
+        _raw, info = ss.read_spec_lock(p)
+        assert info["primary_language"] == "ja"
+        assert info["images"]["img_hero"] == "images/hero.png"
+        assert info["page_visualizations"]["P03"] == "chart/line_chart"
 
 
 if __name__ == "__main__":

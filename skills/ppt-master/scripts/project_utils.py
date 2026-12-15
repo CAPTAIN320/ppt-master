@@ -8,11 +8,18 @@ reusable by other tools.
 
 import argparse
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from console_encoding import configure_utf8_stdio
+from slide_roster import discover_slide_svgs
+from svg_to_pptx.canvas_contract import (
+    CanvasContractError,
+    parse_project_viewbox,
+    read_project_viewbox,
+)
 
 configure_utf8_stdio()
 
@@ -41,25 +48,25 @@ except ImportError:
             'aspect_ratio': '2.35:1'
         },
         'xiaohongshu': {
-            'name': '小红书',
+            'name': 'Xiaohongshu (RED)',
             'dimensions': '1242×1660',
             'viewbox': '0 0 1242 1660',
             'aspect_ratio': '3:4'
         },
         'moments': {
-            'name': 'Moments/Instagram',
+            'name': 'WeChat Moments / IG',
             'dimensions': '1080×1080',
             'viewbox': '0 0 1080 1080',
             'aspect_ratio': '1:1'
         },
         'story': {
-            'name': 'Story/Vertical',
+            'name': 'Story / TikTok',
             'dimensions': '1080×1920',
             'viewbox': '0 0 1080 1920',
             'aspect_ratio': '9:16'
         },
         'banner': {
-            'name': 'Horizontal Banner',
+            'name': 'Landscape Banner',
             'dimensions': '1920×1080',
             'viewbox': '0 0 1920 1080',
             'aspect_ratio': '16:9'
@@ -79,6 +86,18 @@ CANVAS_FORMAT_ALIASES = {
     '朋友圈': 'moments',
     '小红书': 'xiaohongshu',
 }
+
+_DESIGN_SPEC_NAMES = (
+    'design_spec.md',
+    '设计规范与内容大纲.md',
+    'design_specification.md',
+    '设计规范.md',
+)
+_COMMUNICATION_TRACE_KEYS = (
+    'audience',
+    'objective',
+    'core_message',
+)
 
 
 def normalize_canvas_format(format_key: str) -> str:
@@ -159,13 +178,15 @@ def get_project_info(project_path: str) -> Dict:
         Project information dictionary
     """
     project_path = Path(project_path)
+    # ``.`` or ``..`` carry no name of their own; parse the real directory name.
+    dir_name = project_path.resolve().name
 
     # Parse directory name
-    parsed = parse_project_name(project_path.name)
+    parsed = parse_project_name(dir_name)
 
     info = {
         'path': str(project_path),
-        'dir_name': project_path.name,
+        'dir_name': dir_name,
         'name': parsed['name'],
         'format': parsed['format'],
         'format_name': parsed['format_name'],
@@ -188,8 +209,7 @@ def get_project_info(project_path: str) -> Dict:
     info['has_readme'] = (project_path / 'README.md').exists()
 
     # Check design specification files (current standard + legacy names)
-    spec_files = ['design_spec.md', '设计规范与内容大纲.md', 'design_specification.md', '设计规范.md']
-    for spec_file in spec_files:
+    for spec_file in _DESIGN_SPEC_NAMES:
         if (project_path / spec_file).exists():
             info['has_spec'] = True
             info['spec_file'] = spec_file
@@ -206,7 +226,7 @@ def get_project_info(project_path: str) -> Dict:
     # Count SVG files
     svg_output = project_path / 'svg_output'
     if svg_output.exists():
-        svg_files = sorted(svg_output.glob('*.svg'))
+        svg_files = discover_slide_svgs(svg_output)
         info['svg_count'] = len(svg_files)
         info['svg_files'] = [f.name for f in svg_files]
 
@@ -217,13 +237,381 @@ def get_project_info(project_path: str) -> Dict:
     return info
 
 
-def validate_project_structure(project_path: str, verbose: bool = False) -> Tuple[bool, List[str], List[str]]:
+def validate_communication_trace(
+    project_path: str | Path,
+    *,
+    check_lock: bool = True,
+    check_design: bool = True,
+) -> List[str]:
+    """Validate either or both communication-trace surfaces."""
+    root = Path(project_path)
+    design_spec = next(
+        (root / name for name in _DESIGN_SPEC_NAMES if (root / name).is_file()),
+        None,
+    )
+    if design_spec is None or not (check_lock or check_design):
+        return []
+
+    errors: List[str] = []
+    lock_path = root / 'spec_lock.md'
+    if check_lock:
+        if not lock_path.is_file():
+            return [
+                'Communication trace: missing spec_lock.md with a '
+                '## communication section.',
+            ]
+        try:
+            lock_text = lock_path.read_text(encoding='utf-8-sig')
+        except OSError as exc:
+            return [f'Communication trace: unable to read specification files: {exc}']
+
+        communication_match = re.search(
+            r'^##[ \t]+communication[ \t]*$',
+            lock_text,
+            flags=re.IGNORECASE | re.MULTILINE,
+        )
+        if communication_match is None:
+            errors.append(
+                'Communication trace: spec_lock.md must contain a '
+                '## communication section.',
+            )
+        else:
+            next_section = re.search(
+                r'^##[ \t]+',
+                lock_text[communication_match.end():],
+                flags=re.MULTILINE,
+            )
+            section_end = (
+                communication_match.end() + next_section.start()
+                if next_section
+                else len(lock_text)
+            )
+            communication_block = lock_text[
+                communication_match.end():section_end
+            ]
+            missing_keys = [
+                key
+                for key in _COMMUNICATION_TRACE_KEYS
+                if re.search(
+                    rf'^-[ \t]+{re.escape(key)}[ \t]*:',
+                    communication_block,
+                    flags=re.MULTILINE,
+                ) is None
+            ]
+            if missing_keys:
+                errors.append(
+                    'Communication trace: spec_lock.md ## communication is '
+                    f'missing key line(s): {", ".join(missing_keys)}.',
+                )
+
+    if not check_design:
+        return errors
+    try:
+        design_text = design_spec.read_text(encoding='utf-8-sig')
+    except OSError as exc:
+        return [f'Communication trace: unable to read specification files: {exc}']
+
+    outline_match = re.search(
+        r'^##[ \t]+IX\.[ \t]+Content Outline\b.*$',
+        design_text,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    if outline_match is None:
+        errors.append(
+            'Communication trace: design_spec.md must contain '
+            '## IX. Content Outline.',
+        )
+        return errors
+    next_section = re.search(
+        r'^##[ \t]+',
+        design_text[outline_match.end():],
+        flags=re.MULTILINE,
+    )
+    outline_end = (
+        outline_match.end() + next_section.start()
+        if next_section
+        else len(design_text)
+    )
+    outline = design_text[outline_match.end():outline_end]
+    slide_matches = list(re.finditer(
+        r'^#{3,6}[ \t]+Slide[ \t]+([0-9]+|NN)\b.*$',
+        outline,
+        flags=re.IGNORECASE | re.MULTILINE,
+    ))
+    if not slide_matches:
+        errors.append(
+            'Communication trace: design_spec.md §IX contains no Slide blocks.',
+        )
+        return errors
+
+    missing_moves = []
+    missing_relationships = []
+    for index, slide_match in enumerate(slide_matches):
+        block_end = (
+            slide_matches[index + 1].start()
+            if index + 1 < len(slide_matches)
+            else len(outline)
+        )
+        slide_block = outline[slide_match.end():block_end]
+        if re.search(
+            r'^[ \t]*-[ \t]+(?:\*\*)?Audience move(?:\*\*)?[ \t]*:',
+            slide_block,
+            flags=re.IGNORECASE | re.MULTILINE,
+        ) is None:
+            missing_moves.append(slide_match.group(1))
+        if re.search(
+            r'^[ \t]*-[ \t]+(?:\*\*)?Relationships(?:\*\*)?[ \t]*:',
+            slide_block,
+            flags=re.IGNORECASE | re.MULTILINE,
+        ) is None:
+            missing_relationships.append(slide_match.group(1))
+    if missing_moves:
+        errors.append(
+            'Communication trace: every design_spec.md §IX Slide block must '
+            'contain an Audience move line; missing on Slide '
+            f'{", ".join(missing_moves)}.',
+        )
+    if missing_relationships:
+        errors.append(
+            'Communication trace: every design_spec.md §IX Slide block must '
+            'contain a Relationships line; missing on Slide '
+            f'{", ".join(missing_relationships)}.',
+        )
+    return errors
+
+
+def _outline_slide_numbers(design_text: str) -> List[int] | None:
+    """Return the Slide numbers named in design_spec §IX, or None without a §IX."""
+    outline_match = re.search(
+        r'^##[ \t]+IX\.[ \t]+Content Outline\b.*$',
+        design_text,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    if outline_match is None:
+        return None
+    next_section = re.search(
+        r'^##[ \t]+',
+        design_text[outline_match.end():],
+        flags=re.MULTILINE,
+    )
+    outline_end = (
+        outline_match.end() + next_section.start()
+        if next_section
+        else len(design_text)
+    )
+    return [
+        int(match.group(1))
+        for match in re.finditer(
+            r'^#{3,6}[ \t]+Slide[ \t]+([0-9]+)\b',
+            design_text[outline_match.end():outline_end],
+            flags=re.IGNORECASE | re.MULTILINE,
+        )
+    ]
+
+
+def validate_outline_roster(project_path: str | Path) -> List[str]:
+    """Compare the design_spec §IX Slide numbers with the svg_output/ roster.
+
+    A revision round that inserts, drops, or renumbers a page can leave the
+    outline naming a page that no SVG carries (or an SVG the outline never
+    planned) while every per-file check still passes. Only a complete roster
+    is comparable, so callers run this at the final gate; an empty
+    ``svg_output/`` (before authoring) is not a mismatch.
+    """
+    root = Path(project_path)
+    design_spec = next(
+        (root / name for name in _DESIGN_SPEC_NAMES if (root / name).is_file()),
+        None,
+    )
+    svg_output = root / 'svg_output'
+    if design_spec is None or not svg_output.is_dir():
+        return []
+    svg_numbers = set()
+    for svg_file in discover_slide_svgs(svg_output):
+        match = re.match(r'(\d+)', svg_file.name)
+        if match:
+            svg_numbers.add(int(match.group(1)))
+    if not svg_numbers:
+        return []
+    try:
+        design_text = design_spec.read_text(encoding='utf-8-sig')
+    except OSError as exc:
+        return [f'Outline roster: unable to read {design_spec.name}: {exc}']
+    outline_numbers = _outline_slide_numbers(design_text)
+    if not outline_numbers:
+        return []
+    planned = set(outline_numbers)
+    missing = sorted(planned - svg_numbers)
+    extra = sorted(svg_numbers - planned)
+    if not missing and not extra:
+        return []
+    parts = [
+        f'Outline roster: {design_spec.name} §IX names {len(planned)} slide(s) '
+        f'but svg_output/ holds {len(svg_numbers)};'
+    ]
+    if missing:
+        parts.append(
+            'no SVG for Slide ' + ', '.join(f'{n:02d}' for n in missing) + ';'
+        )
+    if extra:
+        parts.append(
+            'no §IX block for page ' + ', '.join(f'{n:02d}' for n in extra) + ';'
+        )
+    parts.append(
+        'renumber the outline, the lock page keys, and the sidecar together '
+        'with the pages.'
+    )
+    return [' '.join(parts)]
+
+
+_SLIDE_JUMP_RE = re.compile(r'#slide-([1-9][0-9]*)\b')
+_EXTERNAL_LINK_RE = re.compile(r'\b(?:[a-z][a-z0-9+.-]*://|mailto:|tel:)[^\s<>"`「」『』（）()]+', re.IGNORECASE)
+_LINK_TRAIL_CHARS = ';,.;，。、）)]`'
+
+
+def _outline_hyperlink_lines(design_text: str) -> Dict[int, str | None]:
+    """Map each §IX Slide number to its ``Hyperlinks`` line (continuation lines joined)."""
+    outline_match = re.search(
+        r'^##[ \t]+IX\.[ \t]+Content Outline\b.*$',
+        design_text,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    if outline_match is None:
+        return {}
+    next_section = re.search(r'^##[ \t]+', design_text[outline_match.end():], flags=re.MULTILINE)
+    outline_end = (
+        outline_match.end() + next_section.start() if next_section else len(design_text)
+    )
+    outline = design_text[outline_match.end():outline_end]
+    slide_matches = list(re.finditer(
+        r'^#{3,6}[ \t]+Slide[ \t]+([0-9]+)\b.*$',
+        outline,
+        flags=re.IGNORECASE | re.MULTILINE,
+    ))
+    lines_by_slide: Dict[int, str | None] = {}
+    for index, slide_match in enumerate(slide_matches):
+        block_end = (
+            slide_matches[index + 1].start() if index + 1 < len(slide_matches) else len(outline)
+        )
+        block_lines = outline[slide_match.end():block_end].splitlines()
+        value = None
+        for position, line in enumerate(block_lines):
+            field = re.match(
+                r'^[ \t]*-[ \t]+(?:\*\*)?Hyperlinks(?:[ \t]*\([^)]*\))?(?:\*\*)?[ \t]*[:：](.*)$',
+                line,
+                flags=re.IGNORECASE,
+            )
+            if field is None:
+                continue
+            parts = [field.group(1)]
+            for continuation in block_lines[position + 1:]:
+                if not continuation.strip() or not continuation.startswith((' ', '\t')):
+                    break
+                parts.append(continuation)
+            value = ' '.join(parts)
+            break
+        lines_by_slide[int(slide_match.group(1))] = value
+    return lines_by_slide
+
+
+def _svg_hyperlink_targets(svg_file: Path) -> Tuple[set, set] | None:
+    """Return (same-deck slide numbers, external hrefs) of an SVG's anchors, or None if unreadable."""
+    try:
+        root = ET.parse(svg_file).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    slides, externals = set(), set()
+    for anchor in root.iter():
+        if anchor.tag not in ('a', '{http://www.w3.org/2000/svg}a'):
+            continue
+        href = anchor.get('href', anchor.get('{http://www.w3.org/1999/xlink}href', '')).strip()
+        jump = _SLIDE_JUMP_RE.fullmatch(href)
+        if jump:
+            slides.add(int(jump.group(1)))
+        elif href:
+            externals.add(href)
+    return slides, externals
+
+
+def validate_outline_hyperlinks(project_path: str | Path) -> List[str]:
+    """Compare each page's hyperlink anchors with its design_spec §IX ``Hyperlinks`` line.
+
+    ``#slide-N`` is an absolute page number, so a page inserted, dropped, or
+    moved shifts every jump after it while each target stays inside the
+    roster and passes the per-file range check. The §IX line names the
+    planned targets in the same ``#slide-N`` form; a page whose anchors and
+    plan disagree is reported. Pages with neither are skipped.
+    """
+    root = Path(project_path)
+    design_spec = next(
+        (root / name for name in _DESIGN_SPEC_NAMES if (root / name).is_file()),
+        None,
+    )
+    svg_output = root / 'svg_output'
+    if design_spec is None or not svg_output.is_dir():
+        return []
+    try:
+        design_text = design_spec.read_text(encoding='utf-8-sig')
+    except OSError as exc:
+        return [f'Outline hyperlinks: unable to read {design_spec.name}: {exc}']
+    planned_lines = _outline_hyperlink_lines(design_text)
+    if not planned_lines:
+        return []
+    errors = []
+    for svg_file in discover_slide_svgs(svg_output):
+        match = re.match(r'(\d+)', svg_file.name)
+        if not match:
+            continue
+        number = int(match.group(1))
+        targets = _svg_hyperlink_targets(svg_file)
+        if targets is None or number not in planned_lines:
+            continue
+        svg_slides, svg_externals = targets
+        line = planned_lines[number]
+        if line is None:
+            if svg_slides or svg_externals:
+                errors.append(
+                    f'Outline hyperlinks: {svg_file.name} carries hyperlinks but '
+                    f'{design_spec.name} §IX Slide {number:02d} has no Hyperlinks line; '
+                    'record each target there (same-deck jumps as #slide-N).'
+                )
+            continue
+        planned_slides = {int(n) for n in _SLIDE_JUMP_RE.findall(line)}
+        planned_externals = {
+            found.group(0).rstrip(_LINK_TRAIL_CHARS)
+            for found in _EXTERNAL_LINK_RE.finditer(line)
+        }
+        if planned_slides != svg_slides:
+            def _fmt(numbers: set) -> str:
+                return ', '.join(f'#slide-{n}' for n in sorted(numbers)) or '(none)'
+            errors.append(
+                f'Outline hyperlinks: {svg_file.name} jumps to {_fmt(svg_slides)} but '
+                f'{design_spec.name} §IX Slide {number:02d} plans {_fmt(planned_slides)}; '
+                'retarget the anchors or the plan so both name the current roster.'
+            )
+        if planned_externals != svg_externals:
+            def _fmt_links(links: set) -> str:
+                return ', '.join(sorted(links)) or '(none)'
+            errors.append(
+                f'Outline hyperlinks: {svg_file.name} links to {_fmt_links(svg_externals)} but '
+                f'{design_spec.name} §IX Slide {number:02d} plans {_fmt_links(planned_externals)}.'
+            )
+    return errors
+
+
+def validate_project_structure(
+    project_path: str,
+    verbose: bool = False,
+    *,
+    validate_communication: bool = True,
+) -> Tuple[bool, List[str], List[str]]:
     """
     Validate project structure completeness.
 
     Args:
         project_path: Project directory path
         verbose: Whether to show detailed fix suggestions
+        validate_communication: Whether to run the communication trace check
 
     Returns:
         (is_valid, error_list, warning_list)
@@ -254,20 +642,21 @@ def validate_project_structure(project_path: str, verbose: bool = False) -> Tupl
 
     # Check required files
     if not (project_path / 'README.md').exists():
-        msg = "Missing required file: README.md"
+        msg = "Missing README.md (optional project notes; nothing reads it)"
         if use_helper and verbose:
             msg += "\n" + ErrorHelper.format_error_message('missing_readme',
                                                            {'project_path': str(project_path)})
-        errors.append(msg)
+        warnings.append(msg)
 
     # Check design specification file
-    spec_files = ['design_spec.md', '设计规范与内容大纲.md', 'design_specification.md', '设计规范.md']
-    has_spec = any((project_path / f).exists() for f in spec_files)
+    has_spec = any((project_path / name).exists() for name in _DESIGN_SPEC_NAMES)
     if not has_spec:
         msg = "Missing design specification file (suggested filename: design_spec.md)"
         if use_helper and verbose:
             msg += "\n" + ErrorHelper.format_error_message('missing_spec')
         warnings.append(msg)
+    elif validate_communication:
+        errors.extend(validate_communication_trace(project_path))
 
     # Check svg_output directory
     svg_output = project_path / 'svg_output'
@@ -298,13 +687,13 @@ def validate_project_structure(project_path: str, verbose: bool = False) -> Tupl
                                                                        {'file_name': svg_file.name})
                     warnings.append(msg)
 
-    # Check directory naming format
-    dir_name = project_path.name
+    # Check directory naming format (``.`` has no name of its own)
+    dir_name = project_path.resolve().name
     if not re.search(r'_\d{8}$', dir_name):
         msg = f"Directory name missing date suffix (_YYYYMMDD): {dir_name}"
         if use_helper and verbose:
             msg += "\n" + \
-                ErrorHelper.format_error_message('missing_date_suffix')
+                ErrorHelper.format_error_message('missing_project_date')
         warnings.append(msg)
 
     is_valid = len(errors) == 0
@@ -323,37 +712,39 @@ def validate_svg_viewbox(svg_files: List[Path], expected_format: Optional[str] =
         List of warnings
     """
     warnings = []
-    viewbox_pattern = re.compile(r'viewBox="([^"]+)"')
-    viewboxes = set()
+    viewboxes = {}
 
     # Determine expected viewBox
     expected_viewbox = None
     if expected_format and expected_format in CANVAS_FORMATS:
-        expected_viewbox = CANVAS_FORMATS[expected_format]['viewbox']
+        expected_viewbox = parse_project_viewbox(
+            CANVAS_FORMATS[expected_format]['viewbox'],
+            context=f"canvas format {expected_format!r}",
+        )
 
-    for svg_file in svg_files[:10]:  # Check first 10 files
+    for svg_file in svg_files:
         try:
-            with open(svg_file, 'r', encoding='utf-8') as f:
-                content = f.read(2000)  # Only read first 2000 characters
-                match = viewbox_pattern.search(content)
-                if match:
-                    viewbox = match.group(1)
-                    viewboxes.add(viewbox)
-
-                    # If expected format is specified, check for match
-                    if expected_viewbox and viewbox != expected_viewbox:
-                        warnings.append(
-                            f"{svg_file.name}: viewBox '{viewbox}' does not match expected format "
-                            f"'{expected_format}' (expected: '{expected_viewbox}')"
-                        )
-                else:
-                    warnings.append(f"{svg_file.name}: viewBox attribute not found")
-        except Exception as e:
-            warnings.append(f"{svg_file.name}: Failed to read - {e}")
+            viewbox = read_project_viewbox(svg_file)
+        except CanvasContractError as exc:
+            warnings.append(str(exc))
+            continue
+        viewboxes[svg_file.name] = viewbox
+        if expected_viewbox and viewbox != expected_viewbox:
+            warnings.append(
+                f"{svg_file.name}: root viewBox '{viewbox.canonical}' must match "
+                f"project format '{expected_format}' ({expected_viewbox.canonical})"
+            )
 
     # Check for multiple different viewBoxes
-    if len(viewboxes) > 1:
-        warnings.append(f"Multiple different viewBox settings detected: {viewboxes}")
+    distinct = {viewbox for viewbox in viewboxes.values()}
+    if len(distinct) > 1:
+        details = ", ".join(
+            f"{name}={viewbox.canonical}"
+            for name, viewbox in sorted(viewboxes.items())
+        )
+        warnings.append(
+            "All project SVG root viewBoxes must match; found " + details
+        )
 
     return warnings
 

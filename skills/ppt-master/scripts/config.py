@@ -40,7 +40,6 @@ WORKFLOWS_DIR = PROJECT_ROOT / 'workflows'
 
 # Repository root directory
 REPO_ROOT = PROJECT_ROOT.parent.parent
-EXAMPLES_DIR = REPO_ROOT / 'examples'
 PROJECTS_DIR = REPO_ROOT / 'projects'
 
 # Template subdirectories
@@ -193,7 +192,7 @@ CANVAS_FORMATS = {
         'use_case': 'WeChat article cover images'
     },
     'xiaohongshu': {
-        'name': '小红书',
+        'name': 'Xiaohongshu (RED)',
         'dimensions': '1242×1660',
         'viewbox': '0 0 1242 1660',
         'width': 1242,
@@ -202,7 +201,7 @@ CANVAS_FORMATS = {
         'use_case': 'Knowledge sharing, product reviews'
     },
     'moments': {
-        'name': 'Moments/Instagram',
+        'name': 'WeChat Moments / IG',
         'dimensions': '1080×1080',
         'viewbox': '0 0 1080 1080',
         'width': 1080,
@@ -211,7 +210,7 @@ CANVAS_FORMATS = {
         'use_case': 'Social media square images'
     },
     'story': {
-        'name': 'Story/Vertical',
+        'name': 'Story / TikTok',
         'dimensions': '1080×1920',
         'viewbox': '0 0 1080 1920',
         'width': 1080,
@@ -220,7 +219,7 @@ CANVAS_FORMATS = {
         'use_case': 'Short video covers, stories'
     },
     'banner': {
-        'name': 'Horizontal Banner',
+        'name': 'Landscape Banner',
         'dimensions': '1920×1080',
         'viewbox': '0 0 1920 1080',
         'width': 1920,
@@ -486,64 +485,22 @@ LAYOUT_MARGINS = {
 
 
 # ============================================================
-# SVG Technical Specifications
+# SVG Policy Reference
 # ============================================================
 
+# Do not mirror element/attribute rules here. The router selects the mandatory
+# core and feature-triggered interfaces; the quality checker enforces them.
+# Keep the exported authority key as the compatibility router for existing
+# config consumers.
 SVG_CONSTRAINTS = {
-    # Forbidden elements - PPT incompatible
-    'forbidden_elements': [
-        # Clipping / Masking
-        # Note: `clipPath` on <image> elements is conditionally allowed — the
-        # converter maps qualifying clip shapes to DrawingML picture geometry.
-        # See references/shared-standards.md §1.2. It is NOT listed here
-        # because this flat list has no per-parent-element semantics; the
-        # actual validation is in svg_quality_checker._check_forbidden_elements.
-        'mask',
-        # Style system
-        'style',
-        # Structure / Nesting
-        'foreignObject',
-        # Text / Fonts
-        'textPath',
-        # Animation / Interaction
-        'animate',
-        'animateMotion',
-        'animateTransform',
-        'animateColor',
-        'set',
-        'script',
-        # Others
-        'iframe',
-    ],
-    # Forbidden attributes
-    # Note: marker-start / marker-end are NOT banned — they are conditionally
-    # allowed (see references/shared-standards.md §1.1). The svg_to_pptx
-    # converter maps qualifying <marker> defs to native DrawingML
-    # <a:headEnd>/<a:tailEnd>.
-    'forbidden_attributes': [
-        'class',
-        'id',
-        'onclick', 'onload', 'onmouseover', 'onmouseout',
-        'onfocus', 'onblur', 'onchange',
-    ],
-    # Forbidden patterns (regex matching)
-    'forbidden_patterns': [
-        r'@font-face',  # Web fonts
-        r'rgba\s*\(',   # rgba colors (PPT incompatible)
-        r'<\?xml-stylesheet\b',  # External CSS
-        r'<link[^>]*rel\s*=\s*["\']stylesheet["\']',
-        r'@import\s+',  # External CSS
-        r'<g[^>]*\sopacity\s*=',  # Group opacity
-        r'<image[^>]*\sopacity\s*=',  # Image opacity
-        r'\bon\w+\s*=',  # Event attributes
-        r'(?s)(?=.*<symbol)(?=.*<use\b)',  # <symbol> + <use> complex usage (order-independent)
-    ],
-    'recommended_fonts': [
-        'system-ui',
-        '-apple-system',
-        'BlinkMacSystemFont',
-        'Segoe UI'
-    ]
+    'authority': 'skills/ppt-master/references/shared-standards.md',
+    'core_authority': 'skills/ppt-master/references/shared-standards-core.md',
+    'conditional_authorities': {
+        'effects': 'skills/ppt-master/references/svg-effects.md',
+        'native_data': 'skills/ppt-master/references/native-data-interface.md',
+        'pptx_structure': 'skills/ppt-master/references/pptx-structure-interface.md',
+    },
+    'validator': 'skills/ppt-master/scripts/svg_quality_checker.py',
 }
 
 
@@ -641,19 +598,6 @@ class Config:
             Font size (pixels)
         """
         return FONT_SIZES.get(size_name, FONT_SIZES['body'])
-
-    @staticmethod
-    def validate_svg_element(element_name: str) -> bool:
-        """
-        Validate whether an SVG element is allowed.
-
-        Args:
-            element_name: Element name
-
-        Returns:
-            Whether the element is allowed
-        """
-        return element_name.lower() not in [e.lower() for e in SVG_CONSTRAINTS['forbidden_elements']]
 
     @staticmethod
     def get_project_path(subdir: str = '') -> Path:

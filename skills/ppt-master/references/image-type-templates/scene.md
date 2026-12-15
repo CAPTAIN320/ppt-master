@@ -21,7 +21,7 @@ Atmospheric environment with narrative — a moment, a place, a situation render
 ```
 
 | LAYOUT | Three-layer composition: foreground (subject + immediate context), middle ground (supporting environment), background (atmospheric depth). The viewer reads the scene like a small story |
-| ELEMENTS | One or more figures (simplified silhouettes unless `corporate-photo`) in an environment. Environmental elements (sun, lamp, tree, desk) support the narrative |
+| ELEMENTS | One or more figures treated according to the selected rendering and Reference, inside an environment. Environmental elements (sun, lamp, tree, desk) support the narrative |
 | NEGATIVE SPACE | Atmospheric perspective creates breathing room — background paler than foreground |
 | ATMOSPHERE | Lighting direction, color temperature, and mood are deliberate (golden-hour, evening light, morning haze, etc.) |
 
@@ -34,8 +34,10 @@ Scenes are visual narratives — most read better with text routed to SVG overla
 ### `text_policy: embedded` (decorative atmosphere or diegetic text)
 
 Two valid cases:
-- Decorative atmosphere lettering — a large stylized word in the bleed serving as visual mood ("WANDER", "QUIET"). Describe artistic treatment; spelling is not critical.
-- Diegetic text — a sign in the scene, a label on a book. Often fails to render correctly; only use when essential to the narrative.
+- Decorative atmosphere lettering — a large stylized word in the bleed serving as visual mood ("WANDER", "QUIET"). Describe the artistic treatment.
+- Diegetic text — a sign in the scene, a label on a book, when the narrative needs it.
+
+Either way, name the exact characters ([`image-generator.md`](../image-generator.md) §5.3).
 
 ---
 

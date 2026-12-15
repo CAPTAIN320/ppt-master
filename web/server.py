@@ -478,24 +478,65 @@ def _resolve_proj_dir(job_id: str) -> Path:
     return proj_dir
 
 
-def _run_svg_to_pptx(proj_dir: Path, tmp_path: Path, animation: Optional[str] = None) -> None:
+def _is_legacy_pre_v7_project(proj_dir: Path) -> bool:
+    """Detect pre-v7.1.0 projects (no spec-lock/v1 header or no spec_lock.md)."""
+    lock_file = proj_dir / "spec_lock.md"
+    if not lock_file.is_file():
+        return True
+    try:
+        head = lock_file.read_text(encoding="utf-8", errors="replace")[:300]
+    except OSError:
+        return True
+    return "ppt-master-schema: spec-lock/v1" not in head
+
+
+def _ensure_quality_report(proj_dir: Path) -> None:
+    """Ensure validation/svg_quality_report.json exists before svg_to_pptx.py runs."""
+    report_path = proj_dir / "validation" / "svg_quality_report.json"
+    if report_path.is_file():
+        return
+    checker = REPO_ROOT / "skills" / "ppt-master" / "scripts" / "svg_quality_checker.py"
+    if not checker.is_file():
+        return
+    cmd = ["python3", str(checker), str(proj_dir), "--canonical-authoring", "--stage", "final", "--json"]
+    if not (proj_dir / "spec_lock.md").is_file():
+        cmd.append("--quick-generate")
+    subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True)
+
+
+def _run_svg_to_pptx(
+    proj_dir: Path,
+    tmp_path: Path,
+    animation: Optional[str] = None,
+    native_charts_tables: bool = False,
+) -> None:
     """Run svg_to_pptx.py, writing output to tmp_path. Raises HTTPException on failure.
 
     `animation` maps directly to svg_to_pptx.py's `-a`/`--animation` flag
     ("none" = no per-element entrance builds, page transitions still apply;
-    "auto" = automatic per-element entrance animations). Omitted when None
-    so callers that don't care about the animation toggle keep the script's
-    own default behavior.
+    "auto" = automatic per-element entrance animations).
+    `native_charts_tables` appends `--native-charts-and-tables` when True.
     """
+    _ensure_quality_report(proj_dir)
+
     script_path = REPO_ROOT / "skills" / "ppt-master" / "scripts" / "svg_to_pptx.py"
     cmd = ["python3", str(script_path), str(proj_dir), "-o", str(tmp_path)]
     if animation is not None:
         cmd += ["-a", animation]
+    if native_charts_tables:
+        cmd.append("--native-charts-and-tables")
     result = subprocess.run(
         cmd,
         cwd=str(REPO_ROOT),
         capture_output=True,
     )
+    if result.returncode != 0 and _is_legacy_pre_v7_project(proj_dir):
+        print(f"[export] Legacy pre-v7 project {proj_dir.name} failed strict release gate; retrying with --enable-dangerous-nonconforming-svg-export")
+        result = subprocess.run(
+            cmd + ["--enable-dangerous-nonconforming-svg-export"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+        )
     if result.returncode != 0:
         stderr_text = result.stderr.decode("utf-8", errors="replace")
         raise HTTPException(
@@ -511,17 +552,14 @@ async def download_pptx(
     job_id: str,
     background_tasks: BackgroundTasks,
     animation: str = Query(default="none", pattern="^(none|auto)$"),
+    native_charts_tables: bool = Query(default=False),
 ):
     """On-demand PPTX export — generates from SVG on every request, streams, then deletes the temp file.
 
     No PPTX is saved permanently. The file exists on disk only for the duration
     of the HTTP response.
 
-    Accepts the same `animation` query parameter ("none" | "auto") as
-    POST /jobs/{job_id}/export, threaded straight through to svg_to_pptx.py's
-    `-a`/`--animation` flag. This is how the job_done download bar's
-    No Animations / Animations toggle controls the export. Default "none"
-    preserves the pre-existing (transitions-only, no per-element builds) behavior.
+    Accepts `animation` ("none" | "auto") and `native_charts_tables` (bool).
     """
     proj_dir = _resolve_proj_dir(job_id)
     project_name = proj_dir.name
@@ -531,7 +569,7 @@ async def download_pptx(
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
 
-    _run_svg_to_pptx(proj_dir, tmp_path, animation=animation)
+    _run_svg_to_pptx(proj_dir, tmp_path, animation=animation, native_charts_tables=native_charts_tables)
 
     # Schedule deletion after the response is fully streamed.
     background_tasks.add_task(tmp_path.unlink, True)
@@ -552,14 +590,11 @@ async def export_pptx(
     job_id: str,
     background_tasks: BackgroundTasks,
     animation: str = Query(default="none", pattern="^(none|auto)$"),
+    native_charts_tables: bool = Query(default=False),
 ):
     """Generate a PPTX on-demand from SVG files — no file is saved permanently.
 
-    Mostly identical logic to GET /jobs/{job_id}/download; kept as a separate
-    POST endpoint for clients that prefer it. Additionally accepts an
-    `animation` query parameter ("none" | "auto") threaded straight through
-    to svg_to_pptx.py's `-a`/`--animation` flag — this is how the project
-    card's No Animations / Animations toggle controls the export.
+    Accepts `animation` ("none" | "auto") and `native_charts_tables` (bool).
     """
     proj_dir = _resolve_proj_dir(job_id)
     project_name = proj_dir.name
@@ -568,7 +603,7 @@ async def export_pptx(
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
 
-    _run_svg_to_pptx(proj_dir, tmp_path, animation=animation)
+    _run_svg_to_pptx(proj_dir, tmp_path, animation=animation, native_charts_tables=native_charts_tables)
 
     background_tasks.add_task(tmp_path.unlink, True)
 

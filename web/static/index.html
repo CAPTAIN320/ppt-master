@@ -2094,10 +2094,17 @@
         <div class="download-info">
           <div class="download-title">✅ Presentation Ready!</div>
           <div class="download-sub" id="download-filename">Your PPTX has been exported.</div>
-          <div class="anim-toggle" id="download-anim-toggle" data-value="none"
-               title="Animations add element build/entrance effects when opening the deck in PowerPoint. No Animations exports a static deck (page transitions still apply).">
-            <button type="button" class="anim-toggle-btn active" data-anim="none" onclick="setDownloadAnimationPref('none')">No Animations</button>
-            <button type="button" class="anim-toggle-btn" data-anim="auto" onclick="setDownloadAnimationPref('auto')">Animations</button>
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:6px;">
+            <div class="anim-toggle" id="download-anim-toggle" data-value="none" style="margin-top:0;"
+                 title="Animations add element build/entrance effects when opening the deck in PowerPoint. No Animations exports a static deck (page transitions still apply).">
+              <button type="button" class="anim-toggle-btn active" data-anim="none" onclick="setDownloadAnimationPref('none')">No Animations</button>
+              <button type="button" class="anim-toggle-btn" data-anim="auto" onclick="setDownloadAnimationPref('auto')">Animations</button>
+            </div>
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-secondary);cursor:pointer;user-select:none;"
+                   title="Export charts and tables marked Native-ready as editable PowerPoint Chart/Table objects (--native-charts-and-tables).">
+              <input type="checkbox" id="download-native-ct" onchange="setDownloadNativeChartsTables(this.checked)" />
+              Native Charts/Tables
+            </label>
           </div>
         </div>
         <a class="btn btn-download" id="download-btn" href="#" download>
@@ -3111,6 +3118,7 @@ let downloadBaseUrl = null;
 // section since only one job can be "just finished" at a time.
 // Defaults to 'none' (no per-element builds), matching pre-existing behavior.
 let downloadAnimationPref = 'none';
+let downloadNativeChartsTables = false;
 
 function showDownloadBar(url, filename) {
   downloadBaseUrl = url;
@@ -3126,9 +3134,15 @@ function applyDownloadHref() {
   const btn = document.getElementById('download-btn');
   if (!btn || !downloadBaseUrl) return;
   const sep = downloadBaseUrl.includes('?') ? '&' : '?';
-  btn.href = `${downloadBaseUrl}${sep}animation=${encodeURIComponent(downloadAnimationPref)}`;
+  const nativeParam = downloadNativeChartsTables ? '&native_charts_tables=true' : '';
+  btn.href = `${downloadBaseUrl}${sep}animation=${encodeURIComponent(downloadAnimationPref)}${nativeParam}`;
   const sub = document.getElementById('download-filename');
   if (sub) btn.download = sub.textContent || 'presentation.pptx';
+}
+
+function setDownloadNativeChartsTables(checked) {
+  downloadNativeChartsTables = Boolean(checked);
+  applyDownloadHref();
 }
 
 function setDownloadAnimationPref(value) {
@@ -3336,6 +3350,11 @@ function buildLibraryCard(job, showDelete) {
         <button type="button" class="anim-toggle-btn active" data-anim="none" onclick="setAnimationPref('${job.id}', 'none')">No Animations</button>
         <button type="button" class="anim-toggle-btn" data-anim="auto" onclick="setAnimationPref('${job.id}', 'auto')">Animations</button>
       </div>
+      <label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--text-secondary);margin-top:6px;cursor:pointer;user-select:none;"
+             title="Export charts and tables marked Native-ready as editable PowerPoint Chart/Table objects (--native-charts-and-tables).">
+        <input type="checkbox" id="native-ct-${job.id}" onchange="setNativeChartsTablesPref('${job.id}', this.checked)" />
+        Native Charts/Tables
+      </label>
     </div>
     <div class="library-card-actions">
       ${slideCount > 0 ? `<button class="btn btn-view-slides" onclick="loadJobSlides('${job.id}')">▶ View Slides</button>` : ''}
@@ -3399,6 +3418,7 @@ async function loadLibrary() {
 // Per-card animation preference — in-memory only, resets to 'none' on page
 // reload (no per-project persistence mechanism exists for similar toggles).
 const animationPrefs = {};
+const nativeChartsTablesPrefs = {};
 
 function setAnimationPref(jobId, value) {
   animationPrefs[jobId] = value;
@@ -3408,6 +3428,10 @@ function setAnimationPref(jobId, value) {
   toggle.querySelectorAll('.anim-toggle-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.anim === value);
   });
+}
+
+function setNativeChartsTablesPref(jobId, checked) {
+  nativeChartsTablesPrefs[jobId] = Boolean(checked);
 }
 
 async function downloadPresentation(jobId, title) {
@@ -3429,9 +3453,10 @@ async function downloadPresentation(jobId, title) {
 
   // Default to 'none' (no per-element builds) when the toggle was never touched.
   const animation = animationPrefs[jobId] || 'none';
+  const nativeChartsTables = nativeChartsTablesPrefs[jobId] ? '&native_charts_tables=true' : '';
 
   try {
-    const resp = await fetch(`/jobs/${jobId}/export?animation=${encodeURIComponent(animation)}`, { method: 'POST' });
+    const resp = await fetch(`/jobs/${jobId}/export?animation=${encodeURIComponent(animation)}${nativeChartsTables}`, { method: 'POST' });
     if (!resp.ok) {
       let detail = `HTTP ${resp.status}`;
       try {
