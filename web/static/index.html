@@ -875,10 +875,11 @@
       flex: 1;
       min-width: 0;
       min-height: 0;
+      container-type: size;
       display: flex;
       flex-direction: column;
       align-items: center;
-      justify-content: flex-start;
+      justify-content: center;
       gap: 10px;
       background:
         radial-gradient(circle at 50% 0, var(--accent-dim), transparent 20rem),
@@ -886,25 +887,32 @@
       border: 1px solid var(--border);
       border-radius: 14px;
       overflow: hidden;
-      padding: 12px 16px;
+      padding: 10px 16px 14px;
     }
 
     .log-live-stage {
       position: relative;
-      flex: 1;
+      flex: 0 1 auto;
       min-height: 0;
-      width: 100%;
+      max-width: 100%;
       display: flex;
       align-items: center;
       justify-content: center;
       overflow: hidden;
+      border-radius: 10px;
     }
 
     #log-live-viewer-img {
-      max-width: 100%;
-      max-height: 100%;
+      max-width: calc(100cqw - 32px);
+      max-height: calc(100cqh - 76px);
+      width: auto;
+      height: auto;
       object-fit: contain;
       display: block;
+    }
+
+    .log-live-stage:has(+ .slide-edit-dock.hidden) #log-live-viewer-img {
+      max-height: calc(100cqh - 24px);
     }
 
     /* Thumbnail strip items for the live panel — mirrors .strip-item /
@@ -1285,6 +1293,7 @@
       flex: 1;
       min-width: 0;
       min-height: 0;
+      container-type: size;
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -1294,13 +1303,13 @@
         radial-gradient(circle at 50% 0, var(--accent-dim), transparent 35rem),
         var(--bg);
       overflow: hidden;
-      padding: clamp(14px, 2.4vw, 32px) clamp(24px, 4vw, 54px) clamp(18px, 2.8vw, 36px);
+      padding: 14px clamp(24px, 4vw, 54px) 20px;
     }
 
     #slide-viewer-stage {
-      flex: 1;
+      flex: 0 1 auto;
       min-height: 0;
-      width: 100%;
+      max-width: 100%;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -1308,10 +1317,9 @@
 
     #slide-viewer-inner {
       position: relative;
+      width: min(calc(100cqw - 48px), calc((100cqh - 104px) * 16 / 9));
       max-width: 100%;
-      max-height: 100%;
-      width: 100%;
-      aspect-ratio: 16/9;
+      aspect-ratio: 16 / 9;
       background: var(--bg-card);
       border: 1px solid var(--border);
       border-radius: 22px;
@@ -1320,6 +1328,10 @@
       align-items: center;
       justify-content: center;
       box-shadow: var(--shadow), 0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+    }
+
+    #slide-viewer-stage:has(+ .slide-edit-dock.hidden) #slide-viewer-inner {
+      width: min(calc(100cqw - 48px), calc((100cqh - 48px) * 16 / 9));
     }
 
     #slide-viewer-img {
@@ -1352,23 +1364,24 @@
 
     /* ── Below-slide prompt edit dock & loading veil ──────────────────────── */
     .slide-edit-dock {
-      width: min(620px, 100%);
+      width: min(600px, 100%);
       flex-shrink: 0;
-      background: var(--header-bg);
-      background: color-mix(in srgb, var(--bg-card) 86%, transparent);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
+      background: var(--bg-card);
       border: 1px solid var(--border);
       border-radius: 999px;
       padding: 5px 6px 5px 14px;
       display: flex;
       align-items: center;
       gap: 8px;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
       transition: border-color 0.2s ease, box-shadow 0.2s ease;
     }
 
     .slide-edit-dock.hidden { display: none; }
+
+    .slide-edit-dock:hover {
+      border-color: var(--accent-soft, var(--border-focus));
+    }
 
     .slide-edit-dock:focus-within {
       border-color: var(--border-focus);
@@ -2057,6 +2070,12 @@
       }
       .strip-item { width: 126px; padding: 0; border-left: none; border-bottom: 3px solid transparent; }
       .strip-item.selected { border-bottom-color: var(--accent); }
+      #slide-viewer-inner {
+        width: min(100cqw, calc((100cqh - 84px) * 16 / 9));
+      }
+      #slide-viewer-stage:has(+ .slide-edit-dock.hidden) #slide-viewer-inner {
+        width: min(100cqw, calc((100cqh - 24px) * 16 / 9));
+      }
     }
 
     @media (prefers-reduced-motion: reduce) {
