@@ -349,6 +349,18 @@ def _slugify_topic(topic: str, max_len: int = 40) -> str:
     return s[:max_len].strip("_") or "deck"
 
 
+def _format_duration(seconds: float) -> str:
+    """Format an elapsed duration in seconds as a human-readable string."""
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {mins:02d}m {secs:02d}s"
+    if mins > 0:
+        return f"{mins}m {secs:02d}s"
+    return f"{secs}s"
+
+
 async def _run_cli(job_id: str, store: JobStore, *argv: str) -> tuple[int, str]:
     """Run ``python3 <argv...>`` from REPO_ROOT, log a short tail, return (rc, output)."""
     cmd = ["python3", *argv]
@@ -484,6 +496,10 @@ def _build_user_message(
     slide_count_pref: str = "",
     image_usage_pref: str = "",
     project: dict | None = None,
+    editable_charts_tables: bool = False,
+    cutout_images: bool = False,
+    native_hyperlinks: bool = False,
+    icon_library_pref: str = "",
 ) -> str | list:
     """Build the initial user message for the agent."""
     parts = []
@@ -536,6 +552,60 @@ def _build_user_message(
             f"dict matches this preference exactly (map to the pipeline's image_usage ids: 'ai', 'provided', 'web', or 'none')."
         )
 
+    if editable_charts_tables:
+        parts.append(
+            "User enabled **Editable Native PowerPoint Charts & Tables**: "
+            "Strategist must design data charts and tables as `Native-ready=yes` in `design_spec.md`, "
+            "with matching `## page_visualizations` entries (e.g., `chart/<key>` or `table/<key>`) in `spec_lock.md`. "
+            'Executor must include `data-pptx-replace-with="chart"` on chart groups and `data-pptx-replace-with="table"` '
+            "on table groups so `--native-charts-and-tables` exports natively editable PowerPoint charts and tables."
+        )
+
+    if cutout_images:
+        parts.append(
+            "User enabled **Transparent Cutout / Isolated Illustrations**: "
+            "When AI images are used, Strategist and Image_Generator should prefer transparent-background isolated "
+            'illustrations/cutouts where visually appropriate, setting `"background": "transparent"` on those items '
+            "in `images/image_prompts.json` (supported by `gpt-image-2.5-sunburst` / `gpt-image-2.5-flare`). "
+            'Executor must embed cutout images in SVG with `preserveAspectRatio="xMidYMid meet"`.'
+        )
+
+    if native_hyperlinks:
+        parts.append(
+            "User enabled **Native PowerPoint Hyperlinks**: "
+            "Strategist must plan native PowerPoint hyperlinks — clickable same-deck slide jumps (`#slide-N`, e.g., from "
+            "agenda/TOC or section cards) and external source/citation URLs (`https://...`) where relevant — and explicitly "
+            "record every hyperlink target on each slide's `**Hyperlinks**` line in `design_spec.md` §IX (required by "
+            'v7.1.0 communication trace validation) so Executor emits valid `<a href="...">` links.'
+        )
+
+    if icon_library_pref:
+        if icon_library_pref == "none":
+            parts.append(
+                "User's icon library preference: **none** (no bundled icons). "
+                "Strategist must set `icons.library: none` and `icons.inventory: none` in `spec_lock.md`, skip `icon_sync.py`, "
+                "and reflect `none` in `confirm_gate` `recommendations.icons` (IMPORTANT: when auto-approve is active, "
+                "`recommendations` becomes the final confirmed value)."
+            )
+        elif icon_library_pref == "simple-icons":
+            parts.append(
+                "User's icon library preference: **simple-icons** (brand/tech marks). "
+                "Note that `spec_lock.md` requires `icons.library` to be one of `tabler-outline|tabler-filled|chunk-filled|phosphor-duotone|none`, "
+                "while `simple-icons/<brand>` marks belong in `icons.inventory` and are synced via `icon_sync.py`. "
+                "Strategist should prioritize `simple-icons/<brand>` marks for brand/tech concepts (using `none` or a clean "
+                "fallback library in `icons.library` if UI icons are also needed) and reflect this in `confirm_gate` "
+                "`recommendations.icons` (IMPORTANT: when auto-approve is active, `recommendations` becomes the final confirmed value)."
+            )
+        else:
+            _stroke_note = " (and set `icons.stroke_width: 1.5` or `2`)" if icon_library_pref == "tabler-outline" else ""
+            parts.append(
+                f"User's icon library preference: **{icon_library_pref}**. "
+                f"Strategist must set `icons.library: {icon_library_pref}`{_stroke_note} in `spec_lock.md`, "
+                f"use only `{icon_library_pref}` icons in `icon_sync.py` / `spec_lock.md`, and honor `{icon_library_pref}` "
+                f"in `confirm_gate` `recommendations.icons` (IMPORTANT: when auto-approve is active, `recommendations` "
+                f"becomes the final confirmed value)."
+            )
+
     joined_text = "\n\n".join(parts)
 
     image_files = [f for f in uploaded_files if f.get("type", "").startswith("image/")]
@@ -568,11 +638,16 @@ async def run_job(
     slide_count_pref: str = "",
     image_usage_pref: str = "",
     auto_confirm: bool = False,
+    editable_charts_tables: bool = False,
+    cutout_images: bool = False,
+    native_hyperlinks: bool = False,
+    icon_library_pref: str = "",
 ) -> None:
     """
     Main agent loop. Runs as an asyncio task.
     Drives the full PPT Master pipeline via OpenAI-compatible tool-calling.
     """
+    run_started_mono = time.monotonic()
     agent_api_key = os.environ.get("AGENT_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
     agent_base_url = os.environ.get("AGENT_BASE_URL") or os.environ.get("OPENAI_BASE_URL", "")
 
@@ -592,6 +667,14 @@ async def run_job(
     await store.append_log(job_id, f"[Agent] Canvas: {canvas_format}\n")
     await store.append_log(job_id, f"[Agent] Theme: {theme}\n")
     await store.append_log(job_id, f"[Agent] Auto-confirm: {auto_confirm}\n")
+    if editable_charts_tables:
+        await store.append_log(job_id, "[Agent] Editable charts & tables: True\n")
+    if cutout_images:
+        await store.append_log(job_id, "[Agent] Cutout images: True\n")
+    if native_hyperlinks:
+        await store.append_log(job_id, "[Agent] Native hyperlinks: True\n")
+    if icon_library_pref:
+        await store.append_log(job_id, f"[Agent] Icon library preference: {icon_library_pref}\n")
     await store.append_log(job_id, f"[Agent] Base URL: {agent_base_url}\n")
     await store.append_log(job_id, f"[Agent] API key prefix: {agent_api_key[:12]}...\n\n")
 
@@ -607,7 +690,18 @@ async def run_job(
         await store.append_log(job_id, f"[Agent] Project pre-init failed: {exc}\n")
 
     user_message = _build_user_message(
-        topic, canvas_format, model, uploaded_files, theme, slide_count_pref, image_usage_pref, project=project_info
+        topic,
+        canvas_format,
+        model,
+        uploaded_files,
+        theme,
+        slide_count_pref,
+        image_usage_pref,
+        project=project_info,
+        editable_charts_tables=editable_charts_tables,
+        cutout_images=cutout_images,
+        native_hyperlinks=native_hyperlinks,
+        icon_library_pref=icon_library_pref,
     )
     messages: list[dict[str, Any]] = [
         {"role": "user", "content": get_skill_md()},
@@ -992,6 +1086,14 @@ async def run_job(
                 reverse=True,
             )
 
+    elapsed_s = round(max(0.0, time.monotonic() - run_started_mono), 1)
+    if hasattr(store, "set_duration"):
+        store.set_duration(job_id, elapsed_s)
+    await store.append_log(
+        job_id,
+        f"\n[Timing] Generation completed in {_format_duration(elapsed_s)} ({elapsed_s:.1f}s)\n",
+    )
+
     if pptx_files:
         latest = pptx_files[0]
         store.set_status(job_id, "done")
@@ -1001,6 +1103,7 @@ async def run_job(
                 "type": "job_done",
                 "download_url": f"/jobs/{job_id}/download",
                 "filename": latest.name,
+                "duration_seconds": elapsed_s,
             },
         )
     else:
@@ -1011,5 +1114,6 @@ async def run_job(
                 "type": "job_done",
                 "download_url": f"/jobs/{job_id}/download",
                 "message": "Pipeline complete. PPTX will be generated on demand.",
+                "duration_seconds": elapsed_s,
             },
         )

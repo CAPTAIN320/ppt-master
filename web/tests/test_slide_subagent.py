@@ -961,6 +961,279 @@ def test_v7_spec_lock_and_catalog_and_guards():
         assert info["page_visualizations"]["P03"] == "chart/line_chart"
 
 
+
+def test_new_v7_job_options_prompt_and_store():
+    # 1. Defaults must not inject optional v7 feature directives
+    default_msg = agent_runner._build_user_message("Quarterly Review", "ppt169", "gpt-5", [])
+    assert isinstance(default_msg, str)
+    for forbidden in (
+        "Editable Native PowerPoint Charts & Tables",
+        "Native-ready=yes",
+        "data-pptx-replace-with",
+        "Transparent Cutout / Isolated Illustrations",
+        '"background": "transparent"',
+        "Native PowerPoint Hyperlinks",
+        "**Hyperlinks**",
+        "#slide-N",
+        "icon library preference",
+    ):
+        assert forbidden not in default_msg, f"Unexpected default directive: {forbidden}"
+
+    # 2. All toggles enabled + tabler-outline icon library preference
+    full_msg = agent_runner._build_user_message(
+        "Quarterly Review",
+        "ppt169",
+        "gpt-5",
+        [],
+        editable_charts_tables=True,
+        cutout_images=True,
+        native_hyperlinks=True,
+        icon_library_pref="tabler-outline",
+    )
+    assert "Native-ready=yes" in full_msg
+    assert "## page_visualizations" in full_msg
+    assert 'data-pptx-replace-with="chart"' in full_msg
+    assert 'data-pptx-replace-with="table"' in full_msg
+    assert "--native-charts-and-tables" in full_msg
+    assert '"background": "transparent"' in full_msg
+    assert 'preserveAspectRatio="xMidYMid meet"' in full_msg
+    assert "**Hyperlinks**" in full_msg
+    assert "#slide-N" in full_msg
+    assert '<a href="...">` links' in full_msg
+    assert "User's icon library preference: **tabler-outline**." in full_msg
+    assert "`icons.library: tabler-outline` (and set `icons.stroke_width: 1.5` or `2`) in `spec_lock.md`" in full_msg
+    assert "use only `tabler-outline` icons" in full_msg
+
+    # 3. Remaining icon_library_pref variants
+    msg_phosphor = agent_runner._build_user_message(
+        "Quarterly Review", "ppt169", "gpt-5", [], icon_library_pref="phosphor-duotone"
+    )
+    assert "User's icon library preference: **phosphor-duotone**." in msg_phosphor
+    assert "`icons.library: phosphor-duotone` in `spec_lock.md`" in msg_phosphor
+    assert "icons.stroke_width" not in msg_phosphor
+    assert "use only `phosphor-duotone` icons" in msg_phosphor
+
+    msg_simple = agent_runner._build_user_message(
+        "Quarterly Review", "ppt169", "gpt-5", [], icon_library_pref="simple-icons"
+    )
+    assert "User's icon library preference: **simple-icons** (brand/tech marks)." in msg_simple
+    assert "`icons.library` to be one of `tabler-outline|tabler-filled|chunk-filled|phosphor-duotone|none`" in msg_simple
+    assert "`simple-icons/<brand>`" in msg_simple
+    assert "`icons.inventory`" in msg_simple
+
+    msg_none = agent_runner._build_user_message(
+        "Quarterly Review", "ppt169", "gpt-5", [], icon_library_pref="none"
+    )
+    assert "User's icon library preference: **none** (no bundled icons)." in msg_none
+    assert "`icons.library: none` and `icons.inventory: none` in `spec_lock.md`, skip `icon_sync.py`" in msg_none
+
+    # 4. JobStore SQLite schema creation, legacy migration, and bool coercion
+    import sqlite3
+    import web.job_store as js_mod
+
+    if hasattr(js_mod, "_init_db"):
+        orig_db = js_mod.DB_PATH
+        orig_projects = js_mod.PROJECTS_DIR
+        created_ids: list[str] = []
+        try:
+            with tempfile.TemporaryDirectory() as t:
+                tmp_root = Path(t)
+                js_mod.PROJECTS_DIR = tmp_root / "projects"
+                js_mod.PROJECTS_DIR.mkdir()
+
+                # Fresh DB schema
+                fresh_db = tmp_root / "fresh.db"
+                js_mod.DB_PATH = fresh_db
+                js_mod._init_db()
+                with sqlite3.connect(str(fresh_db)) as conn:
+                    cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+                assert "native_charts_tables" in cols
+
+                store = js_mod.JobStore()
+                jid_true = store.create_job(topic="Native On", model="gpt-5", native_charts_tables=True)
+                jid_false = store.create_job(topic="Native Off", model="gpt-5")
+                created_ids.extend([jid_true, jid_false])
+
+                got_true = store.get_job(jid_true)
+                got_false = store.get_job(jid_false)
+                assert got_true is not None and got_true["native_charts_tables"] is True
+                assert got_false is not None and got_false["native_charts_tables"] is False
+
+                store.set_project_path(jid_true, str(js_mod.PROJECTS_DIR / "deck_true"))
+                store.set_project_path(jid_false, str(js_mod.PROJECTS_DIR / "deck_false"))
+                store.set_status(jid_true, "done")
+                store.set_status(jid_false, "done")
+                listed = {j["id"]: j for j in store.list_jobs()}
+                assert listed[jid_true]["native_charts_tables"] is True
+                assert listed[jid_false]["native_charts_tables"] is False
+
+                # Legacy DB without native_charts_tables column migrates cleanly
+                legacy_db = tmp_root / "legacy.db"
+                with sqlite3.connect(str(legacy_db)) as conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE jobs (
+                            id TEXT PRIMARY KEY,
+                            status TEXT NOT NULL DEFAULT 'queued',
+                            project_path TEXT,
+                            log TEXT NOT NULL DEFAULT '',
+                            confirm_data TEXT,
+                            confirm_result TEXT,
+                            error_message TEXT,
+                            topic TEXT,
+                            model TEXT,
+                            slide_count INTEGER NOT NULL DEFAULT 0,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    conn.execute(
+                        "INSERT INTO jobs (id, status, project_path, topic, model, slide_count, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("legacy-1", "done", str(js_mod.PROJECTS_DIR / "deck_legacy"), "Old Deck", "gpt-5", 3,
+                         "2026-01-01T00:00:00", "2026-01-01T00:00:00"),
+                    )
+                    conn.commit()
+
+                js_mod.DB_PATH = legacy_db
+                js_mod._init_db()
+                with sqlite3.connect(str(legacy_db)) as conn:
+                    migrated_cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+                assert "native_charts_tables" in migrated_cols
+
+                legacy_job = store.get_job("legacy-1")
+                assert legacy_job is not None and legacy_job["native_charts_tables"] is False
+
+                jid_migrated = store.create_job(topic="Migrated On", model="gpt-5", native_charts_tables=True)
+                created_ids.append(jid_migrated)
+                store.set_project_path(jid_migrated, str(js_mod.PROJECTS_DIR / "deck_migrated"))
+                store.set_status(jid_migrated, "done")
+
+                migrated_list = {j["id"]: j for j in store.list_jobs()}
+                assert migrated_list["legacy-1"]["native_charts_tables"] is False
+                assert migrated_list[jid_migrated]["native_charts_tables"] is True
+        finally:
+            js_mod.DB_PATH = orig_db
+            js_mod.PROJECTS_DIR = orig_projects
+            for jid in created_ids:
+                js_mod._confirm_events.pop(jid, None)
+                js_mod._cancel_events.pop(jid, None)
+                js_mod._log_queues.pop(jid, None)
+                js_mod._log_len.pop(jid, None)
+
+
+def test_generation_duration_formatting_and_store():
+    # 1. Human-readable duration formatting
+    assert agent_runner._format_duration(0) == "0s"
+    assert agent_runner._format_duration(42) == "42s"
+    assert agent_runner._format_duration(135) == "2m 15s"
+    assert agent_runner._format_duration(3912) == "1h 05m 12s"
+
+    # 2. JobStore SQLite duration_seconds persistence, non-mutating updated_at, and legacy fallback
+    import sqlite3
+    import web.job_store as js_mod
+
+    if hasattr(js_mod, "_init_db"):
+        orig_db = js_mod.DB_PATH
+        orig_projects = js_mod.PROJECTS_DIR
+        created_ids: list[str] = []
+        try:
+            with tempfile.TemporaryDirectory() as t:
+                tmp_root = Path(t)
+                js_mod.PROJECTS_DIR = tmp_root / "projects"
+                js_mod.PROJECTS_DIR.mkdir()
+
+                # Fresh DB schema
+                fresh_db = tmp_root / "fresh.db"
+                js_mod.DB_PATH = fresh_db
+                js_mod._init_db()
+                with sqlite3.connect(str(fresh_db)) as conn:
+                    cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+                assert "duration_seconds" in cols
+
+                store = js_mod.JobStore()
+                jid = store.create_job(topic="Timed Deck", model="gpt-5")
+                created_ids.append(jid)
+                store.set_project_path(jid, str(js_mod.PROJECTS_DIR / "timed_deck"))
+                store.set_status(jid, "done")
+
+                before = store.get_job(jid)
+                assert before is not None
+                updated_before = before["updated_at"]
+
+                store.set_duration(jid, 125.43)
+                after = store.get_job(jid)
+                assert after is not None
+                assert after["duration_seconds"] == 125.4
+                assert after["updated_at"] == updated_before
+
+                listed = {j["id"]: j for j in store.list_jobs()}
+                assert listed[jid]["duration_seconds"] == 125.4
+
+                # Legacy DB without duration_seconds column migrates cleanly
+                legacy_db = tmp_root / "legacy.db"
+                with sqlite3.connect(str(legacy_db)) as conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE jobs (
+                            id TEXT PRIMARY KEY,
+                            status TEXT NOT NULL DEFAULT 'queued',
+                            project_path TEXT,
+                            log TEXT NOT NULL DEFAULT '',
+                            confirm_data TEXT,
+                            confirm_result TEXT,
+                            error_message TEXT,
+                            topic TEXT,
+                            model TEXT,
+                            slide_count INTEGER NOT NULL DEFAULT 0,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    legacy_rows = [
+                        ("legacy-ok", "done", str(js_mod.PROJECTS_DIR / "deck_ok"), "OK", "gpt-5", 3,
+                         "2026-01-01T00:00:00", "2026-01-01T00:03:05.440000"),
+                        ("legacy-86400", "done", str(js_mod.PROJECTS_DIR / "deck_86400"), "Long", "gpt-5", 3,
+                         "2026-01-01T00:00:00", "2026-01-02T00:00:00"),
+                        ("legacy-zero", "done", str(js_mod.PROJECTS_DIR / "deck_zero"), "Zero", "gpt-5", 3,
+                         "2026-01-01T00:00:00", "2026-01-01T00:00:00"),
+                        ("legacy-neg", "done", str(js_mod.PROJECTS_DIR / "deck_neg"), "Neg", "gpt-5", 3,
+                         "2026-01-01T00:01:00", "2026-01-01T00:00:00"),
+                    ]
+                    conn.executemany(
+                        "INSERT INTO jobs (id, status, project_path, topic, model, slide_count, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        legacy_rows,
+                    )
+                    conn.commit()
+
+                js_mod.DB_PATH = legacy_db
+                js_mod._init_db()
+                with sqlite3.connect(str(legacy_db)) as conn:
+                    migrated_cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+                assert "duration_seconds" in migrated_cols
+
+                assert store.get_job("legacy-ok")["duration_seconds"] == 185.4
+                assert store.get_job("legacy-86400")["duration_seconds"] is None
+                assert store.get_job("legacy-zero")["duration_seconds"] is None
+                assert store.get_job("legacy-neg")["duration_seconds"] is None
+
+                migrated_list = {j["id"]: j for j in store.list_jobs()}
+                assert migrated_list["legacy-ok"]["duration_seconds"] == 185.4
+                assert migrated_list["legacy-86400"]["duration_seconds"] is None
+                assert migrated_list["legacy-zero"]["duration_seconds"] is None
+                assert migrated_list["legacy-neg"]["duration_seconds"] is None
+        finally:
+            js_mod.DB_PATH = orig_db
+            js_mod.PROJECTS_DIR = orig_projects
+            for jid in created_ids:
+                js_mod._confirm_events.pop(jid, None)
+                js_mod._cancel_events.pop(jid, None)
+                js_mod._log_queues.pop(jid, None)
+                js_mod._log_len.pop(jid, None)
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

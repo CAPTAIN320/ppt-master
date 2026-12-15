@@ -78,6 +78,17 @@ async def list_examples():
     return JSONResponse(examples)
 
 
+_ALLOWED_ICON_LIBRARY_PREFS: set[str] = {
+    "",
+    "tabler-outline",
+    "tabler-filled",
+    "chunk-filled",
+    "phosphor-duotone",
+    "simple-icons",
+    "none",
+}
+
+
 @app.post("/jobs")
 async def create_job(
     topic: str = Form(...),
@@ -88,9 +99,20 @@ async def create_job(
     slide_count_pref: str = Form(default=""),
     image_usage_pref: str = Form(default=""),
     auto_confirm: str = Form(default="false"),
+    editable_charts_tables: str = Form(default="false"),
+    cutout_images: str = Form(default="false"),
+    native_hyperlinks: str = Form(default="false"),
+    icon_library_pref: str = Form(default=""),
 ):
     """Create a new PPT generation job."""
-    job_id = store.create_job(topic=topic, model=model)
+    editable_ct_bool = editable_charts_tables.strip().lower() == "true"
+    cutout_images_bool = cutout_images.strip().lower() == "true"
+    native_hyperlinks_bool = native_hyperlinks.strip().lower() == "true"
+    icon_pref = icon_library_pref.strip()
+    if icon_pref not in _ALLOWED_ICON_LIBRARY_PREFS:
+        icon_pref = ""
+
+    job_id = store.create_job(topic=topic, model=model, native_charts_tables=editable_ct_bool)
 
     # Save uploaded files
     uploaded_files = []
@@ -121,7 +143,11 @@ async def create_job(
             theme=theme,
             slide_count_pref=slide_count_pref,
             image_usage_pref=image_usage_pref,
-            auto_confirm=auto_confirm == "true",
+            auto_confirm=auto_confirm.strip().lower() == "true",
+            editable_charts_tables=editable_ct_bool,
+            cutout_images=cutout_images_bool,
+            native_hyperlinks=native_hyperlinks_bool,
+            icon_library_pref=icon_pref,
         )
     )
 
@@ -174,6 +200,8 @@ async def get_job(job_id: str):
     if job is not None:
         # Don't return the full log in the status endpoint (can be huge)
         job_summary = {k: v for k, v in job.items() if k != "log"}
+        if job_summary.get("status") == "done" and "download_url" not in job_summary:
+            job_summary["download_url"] = f"/jobs/{job_id}/download"
         return JSONResponse(job_summary)
 
     # Fallback 1: orphan project directory (synthetic entry, not in DB)
@@ -202,6 +230,8 @@ async def get_job(job_id: str):
             "model": None,
             "project_path": str(proj_dir),
             "slide_count": slide_count,
+            "native_charts_tables": False,
+            "duration_seconds": None,
             "download_url": f"/jobs/{job_id}/download",
             "synthetic": True,
         }

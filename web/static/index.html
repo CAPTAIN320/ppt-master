@@ -228,6 +228,7 @@
       border-right: 1px solid var(--border);
       overflow-y: auto;
       overflow-x: hidden;
+      scroll-behavior: smooth;
       padding: 26px 24px 30px;
       display: flex;
       flex-direction: column;
@@ -477,8 +478,107 @@
       margin-bottom: 14px;
     }
 
-    #auto-approve-checkbox {
+    input[type="checkbox"] {
       accent-color: var(--brand);
+    }
+
+    /* ── Feature toggles ──────────────────────────────────────────────────── */
+    .feature-toggles {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 10px 11px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--bg-input);
+    }
+
+    .feature-toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-height: 26px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .feature-toggle-row + .feature-toggle-row {
+      padding-top: 6px;
+      border-top: 1px solid var(--border);
+    }
+
+    .feature-toggle-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.3;
+      cursor: pointer;
+      flex: 1;
+      transition: color 0.15s ease;
+    }
+
+    .feature-toggle-row:hover .feature-toggle-label {
+      color: var(--accent);
+    }
+
+    .toggle-switch {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      width: 36px;
+      height: 20px;
+      flex-shrink: 0;
+      cursor: pointer;
+    }
+
+    .toggle-switch input {
+      position: absolute;
+      opacity: 0;
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      cursor: pointer;
+      z-index: 1;
+    }
+
+    .toggle-slider {
+      position: relative;
+      width: 36px;
+      height: 20px;
+      border-radius: 999px;
+      background: var(--bg-raised);
+      border: 1px solid var(--border-strong);
+      transition: background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .toggle-slider::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      transition: transform 0.2s ease, background 0.2s ease;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+    }
+
+    .toggle-switch input:checked + .toggle-slider {
+      background: var(--brand);
+      border-color: var(--brand);
+      box-shadow: 0 0 0 3px var(--accent-dim);
+    }
+
+    .toggle-switch input:checked + .toggle-slider::after {
+      transform: translateX(16px);
+      background: #fff;
+    }
+
+    .toggle-switch input:focus-visible + .toggle-slider {
+      outline: 3px solid var(--accent-glow);
+      outline-offset: 2px;
     }
 
     .generation-notice {
@@ -1269,10 +1369,11 @@
     .download-inner {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 14px;
     }
 
-    .download-info { flex: 1; }
+    .download-info { flex: 1; min-width: 200px; }
     .download-info .download-title {
       font-size: 13px;
       font-weight: 600;
@@ -1283,6 +1384,30 @@
       font-size: 11px;
       color: var(--text-muted);
     }
+
+    .download-actions {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .download-duration-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .download-duration-badge.hidden { display: none; }
 
     #download-section .btn-download { width: auto; padding: 10px 20px; }
 
@@ -1518,6 +1643,11 @@
       white-space: nowrap;
     }
 
+    .library-card-badges {
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
     .library-card-model-badge {
       display: inline-flex;
       align-items: center;
@@ -1532,6 +1662,20 @@
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+
+    .library-card-duration-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 10.5px;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
     /* ── Per-card animation toggle ─────────────────────────────────────── */
@@ -1751,6 +1895,7 @@
       #theme-toggle { width: 34px; height: 34px; }
       .library-masthead h1 { font-size: 27px; }
       .confirm-actions { flex-direction: column; align-items: stretch; }
+      .download-actions { align-items: flex-start; }
       #slides-ppt-layout { flex-direction: column; }
       #slide-strip {
         width: 100%;
@@ -1877,6 +2022,46 @@
             <option value="web">Web-sourced images</option>
             <option value="none">No images</option>
           </select>
+        </div>
+
+        <div class="form-group">
+          <label for="icon-library-select">Icon Library</label>
+          <select id="icon-library-select">
+            <option value="" selected>Auto</option>
+            <option value="tabler-outline">Tabler Outline (stroke)</option>
+            <option value="tabler-filled">Tabler Filled</option>
+            <option value="chunk-filled">Chunk Filled</option>
+            <option value="phosphor-duotone">Phosphor Duotone</option>
+            <option value="simple-icons">Simple Icons (brand logos)</option>
+            <option value="none">No icons</option>
+          </select>
+        </div>
+
+        <div class="feature-toggles" role="group" aria-label="Generation features">
+          <label class="feature-toggle-row" for="editable-charts-tables-toggle"
+                 title="Generate charts &amp; tables marked Native-ready and enable editable PowerPoint chart/table export (--native-charts-and-tables).">
+            <span class="feature-toggle-label">Editable charts &amp; tables</span>
+            <span class="toggle-switch">
+              <input type="checkbox" id="editable-charts-tables-toggle" />
+              <span class="toggle-slider" aria-hidden="true"></span>
+            </span>
+          </label>
+          <label class="feature-toggle-row" for="cutout-images-toggle"
+                 title="Request transparent-background AI illustrations/cutouts (gpt-image-2.5-sunburst) where appropriate.">
+            <span class="feature-toggle-label">Cutout images</span>
+            <span class="toggle-switch">
+              <input type="checkbox" id="cutout-images-toggle" />
+              <span class="toggle-slider" aria-hidden="true"></span>
+            </span>
+          </label>
+          <label class="feature-toggle-row" for="native-hyperlinks-toggle"
+                 title="Add clickable external source URLs and internal slide-jump links (e.g. interactive TOC/agenda).">
+            <span class="feature-toggle-label">Native hyperlinks</span>
+            <span class="toggle-switch">
+              <input type="checkbox" id="native-hyperlinks-toggle" />
+              <span class="toggle-slider" aria-hidden="true"></span>
+            </span>
+          </label>
         </div>
 
         <div class="form-group" style="flex-direction:row; align-items:center; gap:8px;">
@@ -2100,16 +2285,19 @@
               <button type="button" class="anim-toggle-btn active" data-anim="none" onclick="setDownloadAnimationPref('none')">No Animations</button>
               <button type="button" class="anim-toggle-btn" data-anim="auto" onclick="setDownloadAnimationPref('auto')">Animations</button>
             </div>
-            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-secondary);cursor:pointer;user-select:none;"
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-muted);cursor:pointer;user-select:none;"
                    title="Export charts and tables marked Native-ready as editable PowerPoint Chart/Table objects (--native-charts-and-tables).">
               <input type="checkbox" id="download-native-ct" onchange="setDownloadNativeChartsTables(this.checked)" />
               Native Charts/Tables
             </label>
           </div>
         </div>
-        <a class="btn btn-download" id="download-btn" href="#" download>
-          ⬇ Download PPTX
-        </a>
+        <div class="download-actions">
+          <a class="btn btn-download" id="download-btn" href="#" download>
+            ⬇ Download PPTX
+          </a>
+          <span id="download-duration" class="download-duration-badge hidden" title="Total generation time"></span>
+        </div>
       </div>
     </div>
 
@@ -2501,8 +2689,11 @@ async function startJob() {
   btnIcon.innerHTML = '<div class="spinner"></div>';
   btnText.textContent = 'Starting…';
 
+  const editableChartsTables = document.getElementById('editable-charts-tables-toggle').checked;
+
   // Reset UI
   resetMonitor();
+  setDownloadNativeChartsTables(editableChartsTables);
   // Show loader immediately — status will be set to 'queued' after the POST
   // succeeds, but we want the spinner visible as soon as the button is clicked.
   state.status = 'queued';
@@ -2514,10 +2705,15 @@ async function startJob() {
   formData.append('model', document.getElementById('model-select').value);
   formData.append('theme', document.getElementById('theme-select').value);
   formData.append('auto_confirm', document.getElementById('auto-approve-checkbox').checked ? 'true' : 'false');
+  formData.append('editable_charts_tables', editableChartsTables ? 'true' : 'false');
+  formData.append('cutout_images', document.getElementById('cutout-images-toggle').checked ? 'true' : 'false');
+  formData.append('native_hyperlinks', document.getElementById('native-hyperlinks-toggle').checked ? 'true' : 'false');
   const slideCountPref = document.getElementById('slide-count-select').value;
   if (slideCountPref) formData.append('slide_count_pref', slideCountPref);
   const imageUsagePref = document.getElementById('image-usage-select').value;
   if (imageUsagePref) formData.append('image_usage_pref', imageUsagePref);
+  const iconLibraryPref = document.getElementById('icon-library-select').value;
+  if (iconLibraryPref) formData.append('icon_library_pref', iconLibraryPref);
   state.selectedFiles.forEach(f => formData.append('files', f));
 
   try {
@@ -2586,6 +2782,7 @@ function connectWebSocket(jobId) {
         fetch(`/jobs/${state.jobId}`)
           .then(r => r.json())
           .then(job => {
+            setDownloadNativeChartsTables(Boolean(job.native_charts_tables));
             if (job.status === 'running' || job.status === 'queued' || job.status === 'confirm_pending') {
               appendLog('[Reconnecting…]\n', 'log-agent');
               connectWebSocket(state.jobId);
@@ -2593,12 +2790,24 @@ function connectWebSocket(jobId) {
               // Job reached a terminal state while WS was disconnected
               setStatus(job.status === 'done' ? 'done' : 'error');
               resetGenerateBtn();
-              if (job.download_url) {
-                showDownloadBar(job.download_url, job.filename || 'presentation.pptx');
+              if (job.status === 'done') {
+                showDownloadBar(
+                  job.download_url || `/jobs/${state.jobId}/download`,
+                  job.filename || 'presentation.pptx',
+                  job.duration_seconds
+                );
+              } else if (job.download_url) {
+                showDownloadBar(job.download_url, job.filename || 'presentation.pptx', job.duration_seconds);
               }
               libraryLoaded = false;
               localStorage.removeItem('pptmaster_active_job');
-              appendLog(`\n[Job finished with status: ${job.status}]\n`, job.status === 'done' ? 'log-success' : 'log-error');
+              const reconnectDur = job.status === 'done' ? formatDuration(job.duration_seconds) : '';
+              appendLog(
+                reconnectDur
+                  ? `\n[Job finished with status: ${job.status} in ${reconnectDur}]\n`
+                  : `\n[Job finished with status: ${job.status}]\n`,
+                job.status === 'done' ? 'log-success' : 'log-error'
+              );
             }
           })
           .catch(() => {
@@ -2672,9 +2881,12 @@ function handleEvent(event) {
       setTimeout(resetProgress, 1500);
       state.downloadUrl = event.download_url;
       if (event.download_url) {
-        showDownloadBar(event.download_url, event.filename || 'presentation.pptx');
+        showDownloadBar(event.download_url, event.filename || 'presentation.pptx', event.duration_seconds);
       }
-      appendLog('\n✅ Pipeline complete!\n', 'log-success');
+      {
+        const durStr = formatDuration(event.duration_seconds);
+        appendLog(durStr ? `\n✅ Pipeline complete in ${durStr}!\n` : '\n✅ Pipeline complete!\n', 'log-success');
+      }
       resetGenerateBtn();
       // Invalidate the Library cache so the next visit picks up this new entry.
       libraryLoaded = false;
@@ -2802,6 +3014,19 @@ function escHtml(s) {
 
 function escAttr(s) {
   return String(s).replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+function formatDuration(seconds) {
+  if (seconds == null || seconds === '' || typeof seconds === 'boolean') return '';
+  const num = Number(seconds);
+  if (!Number.isFinite(num) || num < 0) return '';
+  const total = Math.round(num);
+  if (total < 60) return `${total}s`;
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h === 0) return s === 0 ? `${m}m` : `${m}m ${s}s`;
+  return `${h}h ${m}m ${s}s`;
 }
 
 function resetConfirmFields() {
@@ -3120,11 +3345,23 @@ let downloadBaseUrl = null;
 let downloadAnimationPref = 'none';
 let downloadNativeChartsTables = false;
 
-function showDownloadBar(url, filename) {
+function showDownloadBar(url, filename, durationSeconds = null) {
   downloadBaseUrl = url;
   const sub = document.getElementById('download-filename');
   sub.textContent = filename;
   applyDownloadHref();
+
+  const durEl = document.getElementById('download-duration');
+  if (durEl) {
+    const durStr = formatDuration(durationSeconds);
+    if (durStr) {
+      durEl.textContent = `⏱ Generated in ${durStr}`;
+      durEl.classList.remove('hidden');
+    } else {
+      durEl.textContent = '';
+      durEl.classList.add('hidden');
+    }
+  }
 
   state.downloadReady = true;
   updateDownloadVisibility();
@@ -3142,6 +3379,8 @@ function applyDownloadHref() {
 
 function setDownloadNativeChartsTables(checked) {
   downloadNativeChartsTables = Boolean(checked);
+  const cb = document.getElementById('download-native-ct');
+  if (cb) cb.checked = downloadNativeChartsTables;
   applyDownloadHref();
 }
 
@@ -3223,7 +3462,13 @@ function resetMonitor() {
   // reads state.downloadReady, so it must be false first).
   state.downloadReady = false;
   downloadBaseUrl = null;
+  const durEl = document.getElementById('download-duration');
+  if (durEl) {
+    durEl.textContent = '';
+    durEl.classList.add('hidden');
+  }
   setDownloadAnimationPref('none');
+  setDownloadNativeChartsTables(false);
   document.getElementById('download-section').classList.add('hidden');
 
   // Reset the header progress badge back to hidden/idle for the next job.
@@ -3314,12 +3559,17 @@ function toggleLogCollapse() {
  * @param {boolean} showDelete - Whether to show the delete button (false for examples)
  */
 function buildLibraryCard(job, showDelete) {
-  const title      = job.topic || job.id;
-  const slideCount = job.slide_count || 0;
+  const title       = job.topic || job.id;
+  const slideCount  = job.slide_count || 0;
+  const durationStr = formatDuration(job.duration_seconds);
   const createdAt  = job.created_at
     ? new Date(job.created_at + 'Z').toLocaleString([], { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
     : '—';
   const thumbUrl   = slideCount > 0 ? `/jobs/${job.id}/slides/1` : null;
+  if (!(job.id in nativeChartsTablesPrefs)) {
+    nativeChartsTablesPrefs[job.id] = Boolean(job.native_charts_tables);
+  }
+  const nativeCtChecked = Boolean(nativeChartsTablesPrefs[job.id]);
 
   const card = document.createElement('div');
   card.className = 'library-card';
@@ -3340,9 +3590,10 @@ function buildLibraryCard(job, showDelete) {
           <span>🗓 ${escHtml(createdAt)}</span>
           ${slideCount ? `<span>· ${slideCount} slide${slideCount !== 1 ? 's' : ''}</span>` : ''}
         </div>
-        ${job.model ? `
-        <div class="library-card-meta-row">
-          <span class="library-card-model-badge" title="Model: ${escAttr(job.model)}">🤖 ${escHtml(job.model)}</span>
+        ${(job.model || durationStr) ? `
+        <div class="library-card-meta-row library-card-badges">
+          ${job.model ? `<span class="library-card-model-badge" title="Model: ${escAttr(job.model)}">🤖 ${escHtml(job.model)}</span>` : ''}
+          ${durationStr ? `<span class="library-card-duration-badge" title="Generation time: ${escAttr(durationStr)}">⏱ ${escHtml(durationStr)}</span>` : ''}
         </div>` : ''}
       </div>
       <div class="anim-toggle" id="anim-toggle-${job.id}" data-value="none"
@@ -3350,9 +3601,9 @@ function buildLibraryCard(job, showDelete) {
         <button type="button" class="anim-toggle-btn active" data-anim="none" onclick="setAnimationPref('${job.id}', 'none')">No Animations</button>
         <button type="button" class="anim-toggle-btn" data-anim="auto" onclick="setAnimationPref('${job.id}', 'auto')">Animations</button>
       </div>
-      <label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--text-secondary);margin-top:6px;cursor:pointer;user-select:none;"
+      <label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--text-muted);margin-top:6px;cursor:pointer;user-select:none;"
              title="Export charts and tables marked Native-ready as editable PowerPoint Chart/Table objects (--native-charts-and-tables).">
-        <input type="checkbox" id="native-ct-${job.id}" onchange="setNativeChartsTablesPref('${job.id}', this.checked)" />
+        <input type="checkbox" id="native-ct-${job.id}" ${nativeCtChecked ? 'checked' : ''} onchange="setNativeChartsTablesPref('${job.id}', this.checked)" />
         Native Charts/Tables
       </label>
     </div>
@@ -3617,6 +3868,7 @@ if (savedJobId) {
       if (job.status === 'running' || job.status === 'confirm_pending' || job.status === 'queued') {
         // Reconnect to the job
         state.jobId = savedJobId;
+        setDownloadNativeChartsTables(Boolean(job.native_charts_tables));
         document.getElementById('job-info').style.display = 'block';
         document.getElementById('job-id-display').textContent = savedJobId;
         setStatus(job.status);

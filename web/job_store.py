@@ -52,6 +52,8 @@ def _init_db() -> None:
                 topic TEXT,
                 model TEXT,
                 slide_count INTEGER NOT NULL DEFAULT 0,
+                native_charts_tables INTEGER NOT NULL DEFAULT 0,
+                duration_seconds REAL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
@@ -64,6 +66,10 @@ def _init_db() -> None:
             conn.execute("ALTER TABLE jobs ADD COLUMN model TEXT")
         if "slide_count" not in existing:
             conn.execute("ALTER TABLE jobs ADD COLUMN slide_count INTEGER NOT NULL DEFAULT 0")
+        if "native_charts_tables" not in existing:
+            conn.execute("ALTER TABLE jobs ADD COLUMN native_charts_tables INTEGER NOT NULL DEFAULT 0")
+        if "duration_seconds" not in existing:
+            conn.execute("ALTER TABLE jobs ADD COLUMN duration_seconds REAL")
         conn.commit()
 
 
@@ -91,14 +97,41 @@ def log_event_is_stale(event: dict, snapshot_len: int) -> bool:
     )
 
 
+def _fallback_duration_seconds(job: dict) -> Optional[float]:
+    """Return persisted duration_seconds, or derive from timestamps for legacy completed rows."""
+    raw = job.get("duration_seconds")
+    if raw is not None:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return round(val, 1)
+        except (TypeError, ValueError):
+            pass
+    if job.get("synthetic") or job.get("status") != "done":
+        return None
+    created_at = job.get("created_at")
+    updated_at = job.get("updated_at")
+    if not created_at or not updated_at:
+        return None
+    try:
+        diff = (
+            datetime.fromisoformat(str(updated_at)) - datetime.fromisoformat(str(created_at))
+        ).total_seconds()
+    except (TypeError, ValueError):
+        return None
+    if 0 < diff < 86400:
+        return round(diff, 1)
+    return None
+
+
 class JobStore:
-    def create_job(self, topic: str = "", model: str = "") -> str:
+    def create_job(self, topic: str = "", model: str = "", native_charts_tables: bool = False) -> str:
         job_id = str(uuid.uuid4())
         now = datetime.utcnow().isoformat()
         with _get_conn() as conn:
             conn.execute(
-                "INSERT INTO jobs (id, status, topic, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (job_id, "queued", topic, model, now, now),
+                "INSERT INTO jobs (id, status, topic, model, native_charts_tables, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (job_id, "queued", topic, model, 1 if native_charts_tables else 0, now, now),
             )
             conn.commit()
         _confirm_events[job_id] = asyncio.Event()
@@ -112,7 +145,10 @@ class JobStore:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         if row is None:
             return None
-        return dict(row)
+        job = dict(row)
+        job["native_charts_tables"] = bool(job.get("native_charts_tables"))
+        job["duration_seconds"] = _fallback_duration_seconds(job)
+        return job
 
     def set_status(self, job_id: str, status: str) -> None:
         now = datetime.utcnow().isoformat()
@@ -150,6 +186,15 @@ class JobStore:
             )
             conn.commit()
 
+    def set_duration(self, job_id: str, duration_seconds: float) -> None:
+        val = round(max(0.0, float(duration_seconds)), 1)
+        with _get_conn() as conn:
+            conn.execute(
+                "UPDATE jobs SET duration_seconds = ? WHERE id = ?",
+                (val, job_id),
+            )
+            conn.commit()
+
     def list_jobs(self) -> list[dict]:
         """Return all completed (status='done') jobs sorted by creation time descending.
 
@@ -159,7 +204,7 @@ class JobStore:
         """
         with _get_conn() as conn:
             rows = conn.execute(
-                "SELECT id, status, topic, model, project_path, slide_count, created_at, updated_at "
+                "SELECT id, status, topic, model, project_path, slide_count, native_charts_tables, duration_seconds, created_at, updated_at "
                 "FROM jobs WHERE status = 'done' ORDER BY created_at DESC"
             ).fetchall()
         result = []
@@ -169,6 +214,8 @@ class JobStore:
         known_project_names: set[str] = set()
         for row in rows:
             job = dict(row)
+            job["native_charts_tables"] = bool(job.get("native_charts_tables"))
+            job["duration_seconds"] = _fallback_duration_seconds(job)
 
             job["download_url"] = f"/jobs/{job['id']}/download"
 
@@ -259,6 +306,8 @@ class JobStore:
                     "model": None,
                     "project_path": str(proj_dir),
                     "slide_count": slide_count,
+                    "native_charts_tables": False,
+                    "duration_seconds": None,
                     "created_at": created_at,
                     "updated_at": created_at,
                     "download_url": download_url,
@@ -318,6 +367,7 @@ class JobStore:
                 "model": None,
                 "project_path": str(ex_dir),
                 "slide_count": slide_count,
+                "duration_seconds": None,
                 "created_at": ts,
                 "updated_at": ts,
                 "download_url": f"/jobs/{ex_dir.name}/download",
