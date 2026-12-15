@@ -369,7 +369,7 @@ All passed via `.env` / `docker-compose.yml`:
 | ------------------ | --------------------------------------------------------------------- |
 | `AGENT_API_KEY`    | API key for the agent LLM endpoint (falls back to `OPENAI_API_KEY`)   |
 | `AGENT_BASE_URL`   | Base URL for the agent LLM endpoint (falls back to `OPENAI_BASE_URL`) |
-| `AGENT_MODEL`      | Model name for the agent (default: `claude-sonnet-5`)               |
+| `AGENT_MODEL`      | Model name for the agent (default: `gemini-4-hydrogen-long`)      |
 | `OPENAI_API_KEY`   | API key for image generation (and agent fallback)                     |
 | `OPENAI_BASE_URL`  | Base URL for image generation (and agent fallback)                    |
 | `IMAGE_BACKEND`    | Image generation backend (default: `openai`)                          |

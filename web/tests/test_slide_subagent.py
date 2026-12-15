@@ -608,7 +608,7 @@ def test_thinking_extra_body_and_call_llm_text():
     old = {k: os.environ.pop(k, None) for k in ("SLIDE_THINKING_LEVEL", "AGENT_THINKING_LEVEL")}
     try:
         fam = llm_utils._detect_model_family
-        for m in ("gemini-3.8-flash", "gemini-4-argon", "gemini-4-argon-long", "gemini-5.0-pro-preview", "litellm/gemini-5-flash"):
+        for m in ("gemini-3.5-flash", "gemini-4-argon", "gemini-4-argon-long", "gemini-4-hydrogen", "gemini-4-hydrogen-long", "gemini-4-neon", "gemini-4-neon-long", "gemini-5.0-pro-preview", "litellm/gemini-5-flash"):
             assert fam(m) == "gemini", m
         for m in ("claude-sonnet-5.5", "claude-haiku-5.5", "claude-opus-6.0", "anthropic/claude-4", "litellm/claude-sonnet-6.0"):
             assert fam(m) == "claude", m
@@ -621,30 +621,32 @@ def test_thinking_extra_body_and_call_llm_text():
         assert llm_utils._is_gemini_model("Gemini-4-Argon") and not llm_utils._is_gemini_model("gpt-5.4")
 
         eb = llm_utils._thinking_extra_body
-        assert eb("gemini-3.8-flash") == want and eb("gemini-5.0-pro") == want
+        assert eb("gemini-4-hydrogen") == want and eb("gemini-5.0-pro") == want
         assert eb("gemini-4-argon-long") == {"google": g("low"), "extra_body": {"google": g("low")}}
+        assert eb("gemini-4-hydrogen-long") == {"google": g("low"), "extra_body": {"google": g("low")}}
+        assert eb("gemini-4-neon-long") == {"google": g("low"), "extra_body": {"google": g("low")}}
         for m in ("claude-sonnet-5.5", "claude-opus-6.0"):
             assert eb(m) == {"output_config": {"effort": "low"}}, m
         for m in ("gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.4", "gpt-7.0", "gpt-7-turbo", "o3-mini", "o4-high", "GLM-5.3", "glm-6"):
             assert eb(m) == {"reasoning_effort": "low"}, m
         assert eb("dolphin-mistral-24b") is None
-        assert "reasoning_effort" not in str(eb("gemini-3.8-flash"))
+        assert "reasoning_effort" not in str(eb("gemini-4-hydrogen"))
         assert llm_utils._thinking_override_kwargs("gpt-5.4") == {"extra_body": {"reasoning_effort": "low"}}
         assert llm_utils._thinking_override_kwargs("dolphin-mistral-24b") == {}
         for off in ("default", "off", "none", ""):
             os.environ["SLIDE_THINKING_LEVEL"] = off
-            for m in ("gemini-3.8-flash", "claude-sonnet-5.5", "gpt-6.1-sol", "GLM-5.3"):
+            for m in ("gemini-4-hydrogen", "claude-sonnet-5.5", "gpt-6.1-sol", "GLM-5.3"):
                 assert eb(m) is None, (off, m)
         os.environ["SLIDE_THINKING_LEVEL"] = "medium"
-        assert eb("gemini-3.8-flash")["google"]["thinking_config"]["thinking_level"] == "medium"
+        assert eb("gemini-4-hydrogen")["google"]["thinking_config"]["thinking_level"] == "medium"
         assert eb("claude-sonnet-5.5") == {"output_config": {"effort": "medium"}}
         assert eb("gpt-6.1-sol") == {"reasoning_effort": "medium"}
-        assert eb("gemini-3.8-flash", "agent") == want  # separate env
+        assert eb("gemini-4-hydrogen", "agent") == want  # separate env
         os.environ.pop("SLIDE_THINKING_LEVEL")
 
         msgs = [{"role": "user", "content": "hi"}]
         c = FakeClient([("ok", "stop")])
-        _run(llm_utils.call_llm_text(c, "gemini-3.8-flash", msgs))
+        _run(llm_utils.call_llm_text(c, "gemini-4-hydrogen", msgs))
         assert c.calls[0]["extra_body"] == want and "reasoning_effort" not in c.calls[0] and c.calls[0]["stream"] is False
         c = FakeClient([("ok", "stop")])
         _run(llm_utils.call_llm_text(c, "claude-sonnet-5.5", msgs))
@@ -668,7 +670,7 @@ def test_thinking_extra_body_and_call_llm_text():
         assert not llm_utils._is_thinking_param_error(Err("Unsupported parameter: reasoning_effort", 500))
 
         c = FakeClient([Err("Unknown field thinking_config"), ("ok", "stop")])
-        text, _ = _run(llm_utils.call_llm_text(c, "gemini-3.8-flash", msgs))
+        text, _ = _run(llm_utils.call_llm_text(c, "gemini-4-hydrogen", msgs))
         assert text == "ok" and "extra_body" in c.calls[0] and "extra_body" not in c.calls[1]
         for m, body in (("gpt-5.4", "Unsupported parameter: reasoning_effort"), ("claude-sonnet-5.5", "Unknown field output_config")):
             c = FakeClient([Err(body), ("ok", "stop")])
@@ -769,11 +771,11 @@ def test_read_file_batch_and_compact_history():
             {"role": "assistant", "content": None, "tool_calls": [call("r3", "list_dir", {"path": "/app/z"})]},
             {"role": "tool", "tool_call_id": "r3", "content": "ok"},
         ]
-        freed = agent_runner._compact_history(msgs, str(proj), "gemini-3.8-flash")
+        freed = agent_runner._compact_history(msgs, str(proj), "gemini-4-hydrogen")
         out = json.loads(msgs[4]["content"])
         assert freed > 0 and out["files"][0].get("compacted") and out["files"][1]["content"] == "S" * 5000
         agent_runner._assert_pairing(msgs)
-        assert agent_runner._compact_history(msgs, str(proj), "gemini-3.8-flash") == 0
+        assert agent_runner._compact_history(msgs, str(proj), "gemini-4-hydrogen") == 0
 
 
 def test_strategist_catalog_completeness():

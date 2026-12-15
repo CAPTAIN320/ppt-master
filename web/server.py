@@ -82,7 +82,7 @@ async def list_examples():
 async def create_job(
     topic: str = Form(...),
     canvas_format: str = Form(default="ppt169"),
-    model: str = Form(default="claude-sonnet-5"),
+    model: str = Form(default="gemini-4-hydrogen-long"),
     files: list[UploadFile] = File(default=[]),
     theme: str = Form(default="none"),
     slide_count_pref: str = Form(default=""),
@@ -360,7 +360,7 @@ async def debug_test_llm():
         api_key=os.environ.get("OPENAI_API_KEY", ""),
         base_url=os.environ.get("AGENT_BASE_URL", os.environ.get("OPENAI_BASE_URL", "")),
     )
-    model = os.environ.get("AGENT_MODEL", "claude-sonnet-5")
+    model = os.environ.get("AGENT_MODEL", "gemini-4-hydrogen-long")
 
     results = {}
 
