@@ -873,16 +873,31 @@
 
     #log-live-viewer {
       flex: 1;
+      min-width: 0;
+      min-height: 0;
       display: flex;
+      flex-direction: column;
       align-items: center;
-      justify-content: center;
+      justify-content: flex-start;
+      gap: 10px;
       background:
         radial-gradient(circle at 50% 0, var(--accent-dim), transparent 20rem),
         var(--bg);
       border: 1px solid var(--border);
       border-radius: 14px;
       overflow: hidden;
-      padding: 16px;
+      padding: 12px 16px;
+    }
+
+    .log-live-stage {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
     }
 
     #log-live-viewer-img {
@@ -1268,19 +1283,34 @@
     /* Right viewer */
     #slide-viewer {
       flex: 1;
+      min-width: 0;
+      min-height: 0;
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
+      gap: 14px;
       background:
         radial-gradient(circle at 50% 0, var(--accent-dim), transparent 35rem),
         var(--bg);
       overflow: hidden;
-      padding: clamp(24px, 4vw, 54px);
+      padding: clamp(14px, 2.4vw, 32px) clamp(24px, 4vw, 54px) clamp(18px, 2.8vw, 36px);
+    }
+
+    #slide-viewer-stage {
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
     }
 
     #slide-viewer-inner {
-      width: 100%;
+      position: relative;
+      max-width: 100%;
       max-height: 100%;
+      width: 100%;
       aspect-ratio: 16/9;
       background: var(--bg-card);
       border: 1px solid var(--border);
@@ -1319,6 +1349,116 @@
       align-items: center;
       gap: 8px;
     }
+
+    /* ── Below-slide prompt edit dock & loading veil ──────────────────────── */
+    .slide-edit-dock {
+      width: min(620px, 100%);
+      flex-shrink: 0;
+      background: var(--header-bg);
+      background: color-mix(in srgb, var(--bg-card) 86%, transparent);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 5px 6px 5px 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .slide-edit-dock.hidden { display: none; }
+
+    .slide-edit-dock:focus-within {
+      border-color: var(--border-focus);
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3), 0 0 0 3px var(--accent-dim);
+    }
+
+    input[type="text"].slide-edit-input {
+      flex: 1;
+      width: auto;
+      min-width: 0;
+      font-size: 12.5px;
+      color: var(--text);
+      background: transparent;
+      border: none;
+      border-radius: 0;
+      padding: 4px 2px;
+      outline: none;
+      box-shadow: none;
+    }
+
+    input[type="text"].slide-edit-input::placeholder {
+      color: var(--text-muted);
+      opacity: 0.78;
+    }
+
+    input[type="text"].slide-edit-input:focus,
+    input[type="text"].slide-edit-input:focus-visible {
+      border: none;
+      outline: none;
+      box-shadow: none;
+    }
+
+    input[type="text"].slide-edit-input:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .slide-edit-btn {
+      border-radius: 999px;
+      padding: 6px 13px;
+      font-size: 11.5px;
+      font-weight: 700;
+      font-family: var(--font-ui);
+      background: var(--accent-gradient);
+      color: #fff;
+      border: none;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: opacity 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .slide-edit-btn:hover:not(:disabled) {
+      box-shadow: 0 4px 12px var(--accent-glow);
+      transform: translateY(-1px);
+    }
+
+    .slide-edit-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+      transform: none;
+    }
+
+    .slide-edit-feedback {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--success);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .slide-edit-feedback.hidden { display: none; }
+
+    .slide-edit-loading-veil {
+      position: absolute;
+      inset: 0;
+      z-index: 5;
+      background: rgba(10, 12, 20, 0.45);
+      backdrop-filter: blur(3px);
+      -webkit-backdrop-filter: blur(3px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .slide-edit-loading-veil.hidden { display: none; }
 
     /* ── Slide lightbox ───────────────────────────────────────────────────── */
     #lightbox {
@@ -1888,6 +2028,16 @@
       #slide-viewer { padding: 18px; }
     }
 
+    @media (max-width: 600px) {
+      .slide-edit-dock {
+        width: 100%;
+        padding: 4px 5px 4px 10px;
+        gap: 6px;
+      }
+      input[type="text"].slide-edit-input { font-size: 12px; }
+      .slide-edit-btn { padding: 5px 10px; font-size: 11px; }
+    }
+
     @media (max-width: 460px) {
       #header .logo-icon { width: 34px; height: 34px; border-radius: 11px; }
       #header .logo { font-size: 16px; }
@@ -2155,7 +2305,18 @@
           <div id="log-live-slides-layout" style="display:none;">
             <div id="log-live-strip"></div>
             <div id="log-live-viewer">
-              <img id="log-live-viewer-img" src="" alt="" style="display:none;" />
+              <div class="log-live-stage">
+                <img id="log-live-viewer-img" src="" alt="" style="display:none;" />
+                <div class="slide-edit-loading-veil hidden" id="log-slide-edit-loading" onclick="event.stopPropagation()">
+                  <div class="spinner" style="width:18px;height:18px;border-width:2.5px;"></div>
+                  <span id="log-slide-edit-loading-text">Updating slide…</span>
+                </div>
+              </div>
+              <form class="slide-edit-dock hidden" id="log-slide-edit-dock" onsubmit="submitSlideEdit(event, 'live')" onclick="event.stopPropagation()">
+                <input type="text" class="slide-edit-input" id="log-slide-edit-input" placeholder="Edit this slide with a prompt…" autocomplete="off" oninput="onSlideEditInput('live')" />
+                <span class="slide-edit-feedback hidden" id="log-slide-edit-feedback"></span>
+                <button type="submit" class="slide-edit-btn" id="log-slide-edit-btn">✨ Edit</button>
+              </form>
             </div>
           </div>
         </div>
@@ -2221,13 +2382,24 @@
           <div id="slide-strip"></div>
           <!-- Right viewer -->
           <div id="slide-viewer">
-            <div id="slide-viewer-inner">
-              <div id="slide-viewer-empty">
-                <span style="font-size:32px;opacity:0.3;">🖼</span>
-                <span>Select a slide</span>
+            <div id="slide-viewer-stage">
+              <div id="slide-viewer-inner">
+                <div id="slide-viewer-empty">
+                  <span style="font-size:32px;opacity:0.3;">🖼</span>
+                  <span>Select a slide</span>
+                </div>
+                <img id="slide-viewer-img" src="" alt="Selected slide" style="display:none;" />
+                <div class="slide-edit-loading-veil hidden" id="slides-slide-edit-loading" onclick="event.stopPropagation()">
+                  <div class="spinner" style="width:18px;height:18px;border-width:2.5px;"></div>
+                  <span id="slides-slide-edit-loading-text">Updating slide…</span>
+                </div>
               </div>
-              <img id="slide-viewer-img" src="" alt="Selected slide" style="display:none;" />
             </div>
+            <form class="slide-edit-dock hidden" id="slides-slide-edit-dock" onsubmit="submitSlideEdit(event, 'slides')" onclick="event.stopPropagation()">
+              <input type="text" class="slide-edit-input" id="slides-slide-edit-input" placeholder="Edit this slide with a prompt…" autocomplete="off" oninput="onSlideEditInput('slides')" />
+              <span class="slide-edit-feedback hidden" id="slides-slide-edit-feedback"></span>
+              <button type="submit" class="slide-edit-btn" id="slides-slide-edit-btn">✨ Edit</button>
+            </form>
           </div>
         </div>
         <!-- Legacy gallery (hidden, kept for compatibility) -->
@@ -2346,6 +2518,11 @@ const state = {
   ws: null,
   slideCount: 0,
   liveSlideCount: 0,
+  viewingJobId: null,
+  viewingJobStatus: null,
+  viewingIsExample: false,
+  selectedSlideNum: null,
+  selectedLiveSlideNum: null,
   confirmData: null,
   downloadUrl: null,
   // True once the current job has produced a download; independent of which
@@ -2364,6 +2541,11 @@ const state = {
   // PROGRESS_BANDS / tickProgress() / renderProgressBadge().
   progress: { phase: 'idle', percent: 0, current: 0, target: null, phaseStartedAt: null },
 };
+
+// Per-slide prompt drafts and active edit tracking (keyed by `${jobId}:${slideNum}`)
+const slideEditDrafts = {};
+const slideEditingKeys = new Set();
+const slideEditFeedbackTimers = { live: null, slides: null };
 
 // Flag: true after the first successful Library load; prevents redundant
 // fetches on every tab click.  Reset to false when a new job completes so
@@ -2416,6 +2598,7 @@ function setStatus(status) {
   }
 
   updateLiveSlidesLoader();
+  updateSlideEditVisibility();
 }
 
 // ── Live-slides loader visibility ──────────────────────────────────────────
@@ -3124,6 +3307,8 @@ function addSlideThumb(slideNum, url) {
 }
 
 function selectSlide(slideNum) {
+  state.selectedSlideNum = slideNum;
+
   // Update strip selection
   document.querySelectorAll('.strip-item').forEach(el => el.classList.remove('selected'));
   const item = document.getElementById(`strip-item-${slideNum}`);
@@ -3143,9 +3328,18 @@ function selectSlide(slideNum) {
     viewerImg.alt = `Slide ${slideNum}`;
     viewerImg.style.display = 'block';
     viewerImg.style.cursor = 'zoom-in';
-    viewerImg.onclick = () => openLightbox(url, slideNum);
+    viewerImg.onclick = () => openLightbox((item && item.dataset.url) || url, slideNum);
     if (viewerEmpty) viewerEmpty.style.display = 'none';
   }
+
+  const editInput = document.getElementById('slides-slide-edit-input');
+  if (editInput) {
+    const key = `${state.viewingJobId}:${slideNum}`;
+    editInput.value = slideEditDrafts[key] || '';
+    editInput.placeholder = `Edit Slide ${slideNum} with a prompt…`;
+  }
+  clearSlideEditFeedback('slides');
+  updateSlideEditVisibility();
 }
 
 function renderSlides() {
@@ -3211,6 +3405,8 @@ function addLiveSlideThumb(slideNum, url) {
 }
 
 function selectLiveSlide(slideNum) {
+  state.selectedLiveSlideNum = slideNum;
+
   // Update strip selection
   document.querySelectorAll('.live-strip-item').forEach(el => el.classList.remove('selected'));
   const item = document.getElementById(`log-live-strip-item-${slideNum}`);
@@ -3228,7 +3424,246 @@ function selectLiveSlide(slideNum) {
     viewerImg.alt = `Slide ${slideNum}`;
     viewerImg.style.display = 'block';
     viewerImg.style.cursor = 'zoom-in';
-    viewerImg.onclick = () => openLightbox(url, slideNum, 'live');
+    viewerImg.onclick = () => openLightbox((item && item.dataset.url) || url, slideNum, 'live');
+  }
+
+  const editInput = document.getElementById('log-slide-edit-input');
+  if (editInput) {
+    const key = `${state.jobId}:${slideNum}`;
+    editInput.value = slideEditDrafts[key] || '';
+    editInput.placeholder = `Edit Slide ${slideNum} with a prompt…`;
+  }
+  clearSlideEditFeedback('live');
+  updateSlideEditVisibility();
+}
+
+// ── On-slide prompt editing (Log & Slides tabs) ────────────────────────────
+function onSlideEditInput(source) {
+  const isLive = source === 'live';
+  const jobId = isLive ? state.jobId : state.viewingJobId;
+  const slideNum = isLive ? state.selectedLiveSlideNum : state.selectedSlideNum;
+  const input = document.getElementById(isLive ? 'log-slide-edit-input' : 'slides-slide-edit-input');
+  if (!jobId || slideNum == null || !input) return;
+  const key = `${jobId}:${slideNum}`;
+  if (input.value) {
+    slideEditDrafts[key] = input.value;
+  } else {
+    delete slideEditDrafts[key];
+  }
+}
+
+function clearSlideEditFeedback(source) {
+  const el = document.getElementById(source === 'live' ? 'log-slide-edit-feedback' : 'slides-slide-edit-feedback');
+  if (slideEditFeedbackTimers[source]) {
+    clearTimeout(slideEditFeedbackTimers[source]);
+    slideEditFeedbackTimers[source] = null;
+  }
+  if (el) {
+    el.textContent = '';
+    el.classList.add('hidden');
+  }
+}
+
+function showSlideEditFeedback(source, text) {
+  const el = document.getElementById(source === 'live' ? 'log-slide-edit-feedback' : 'slides-slide-edit-feedback');
+  if (!el) return;
+  if (slideEditFeedbackTimers[source]) {
+    clearTimeout(slideEditFeedbackTimers[source]);
+  }
+  el.textContent = text;
+  el.classList.remove('hidden');
+  slideEditFeedbackTimers[source] = setTimeout(() => {
+    el.textContent = '';
+    el.classList.add('hidden');
+    slideEditFeedbackTimers[source] = null;
+  }, 2500);
+}
+
+function updateSlideEditVisibility() {
+  // Log tab: only available once the active job is done generating
+  const logAllowed = Boolean(
+    state.jobId &&
+    state.status === 'done' &&
+    state.liveSlideCount > 0 &&
+    state.selectedLiveSlideNum != null
+  );
+  const logDock = document.getElementById('log-slide-edit-dock');
+  const logLoading = document.getElementById('log-slide-edit-loading');
+  const logLoadingText = document.getElementById('log-slide-edit-loading-text');
+  const logInput = document.getElementById('log-slide-edit-input');
+  const logBtn = document.getElementById('log-slide-edit-btn');
+
+  if (logDock) logDock.classList.toggle('hidden', !logAllowed);
+  const logEditing = logAllowed && slideEditingKeys.has(`${state.jobId}:${state.selectedLiveSlideNum}`);
+  if (logLoading) logLoading.classList.toggle('hidden', !logEditing);
+  if (logLoadingText && logEditing) logLoadingText.textContent = `Editing Slide ${state.selectedLiveSlideNum}…`;
+  if (logInput) logInput.disabled = logEditing;
+  if (logBtn) logBtn.disabled = logEditing;
+
+  // Slides tab: only available for non-example decks whose generation is done
+  const sameActiveNotDone = Boolean(
+    state.viewingJobId &&
+    state.viewingJobId === state.jobId &&
+    state.status !== 'done'
+  );
+  const slidesAllowed = Boolean(
+    state.viewingJobId &&
+    !state.viewingIsExample &&
+    state.viewingJobStatus === 'done' &&
+    !sameActiveNotDone &&
+    state.slideCount > 0 &&
+    state.selectedSlideNum != null
+  );
+  const slidesDock = document.getElementById('slides-slide-edit-dock');
+  const slidesLoading = document.getElementById('slides-slide-edit-loading');
+  const slidesLoadingText = document.getElementById('slides-slide-edit-loading-text');
+  const slidesInput = document.getElementById('slides-slide-edit-input');
+  const slidesBtn = document.getElementById('slides-slide-edit-btn');
+
+  if (slidesDock) slidesDock.classList.toggle('hidden', !slidesAllowed);
+  const slidesEditing = slidesAllowed && slideEditingKeys.has(`${state.viewingJobId}:${state.selectedSlideNum}`);
+  if (slidesLoading) slidesLoading.classList.toggle('hidden', !slidesEditing);
+  if (slidesLoadingText && slidesEditing) slidesLoadingText.textContent = `Editing Slide ${state.selectedSlideNum}…`;
+  if (slidesInput) slidesInput.disabled = slidesEditing;
+  if (slidesBtn) slidesBtn.disabled = slidesEditing;
+}
+
+function refreshSlideImage(jobId, slideNum, bustTs) {
+  const freshUrl = `/jobs/${jobId}/slides/${slideNum}?t=${bustTs}`;
+
+  // Slides tab strip thumbnail + viewer
+  if (state.viewingJobId === jobId) {
+    const stripItem = document.getElementById(`strip-item-${slideNum}`);
+    if (stripItem) {
+      stripItem.dataset.url = freshUrl;
+      const thumbContainer = stripItem.querySelector('.strip-thumb');
+      if (thumbContainer) {
+        const thumbImg = thumbContainer.querySelector('img');
+        if (thumbImg) {
+          thumbImg.src = freshUrl;
+        } else {
+          thumbContainer.innerHTML = `<img src="${freshUrl}" alt="Slide ${slideNum}" onerror="this.parentElement.innerHTML='<div class=\'strip-thumb-loading\'>⚠️<br>Err</div>'" loading="lazy" />`;
+        }
+      }
+    }
+    if (state.selectedSlideNum === slideNum) {
+      const viewerImg = document.getElementById('slide-viewer-img');
+      if (viewerImg) {
+        viewerImg.src = freshUrl;
+        viewerImg.onclick = () => openLightbox(freshUrl, slideNum);
+      }
+    }
+  }
+
+  // Log tab live strip thumbnail + viewer
+  if (state.jobId === jobId) {
+    const liveItem = document.getElementById(`log-live-strip-item-${slideNum}`);
+    if (liveItem) {
+      liveItem.dataset.url = freshUrl;
+      const thumbContainer = liveItem.querySelector('.live-strip-thumb');
+      if (thumbContainer) {
+        const thumbImg = thumbContainer.querySelector('img');
+        if (thumbImg) {
+          thumbImg.src = freshUrl;
+        } else {
+          thumbContainer.innerHTML = `<img src="${freshUrl}" alt="Slide ${slideNum}" onerror="this.parentElement.innerHTML='<div class=\'strip-thumb-loading\'>⚠️<br>Err</div>'" loading="lazy" />`;
+        }
+      }
+    }
+    if (state.selectedLiveSlideNum === slideNum) {
+      const liveViewerImg = document.getElementById('log-live-viewer-img');
+      if (liveViewerImg) {
+        liveViewerImg.src = freshUrl;
+        liveViewerImg.onclick = () => openLightbox(freshUrl, slideNum, 'live');
+      }
+    }
+  }
+
+  // Lightbox if currently open on this slide
+  if (isLightboxOpen() && lightboxSlideNum === slideNum) {
+    const lbJobId = lightboxSource === 'live' ? state.jobId : state.viewingJobId;
+    if (lbJobId === jobId) {
+      const lbImg = document.getElementById('lightbox-img');
+      if (lbImg) lbImg.src = freshUrl;
+    }
+  }
+
+  // Library card thumbnail if slide 1
+  if (slideNum === 1) {
+    const escapedId = (window.CSS && CSS.escape) ? CSS.escape(jobId) : jobId;
+    const card = document.querySelector(`.library-card[data-job-id="${escapedId}"]`);
+    if (card) {
+      const cardImg = card.querySelector('.library-card-thumb img');
+      if (cardImg) {
+        cardImg.style.display = '';
+        const placeholder = cardImg.nextElementSibling;
+        if (placeholder && placeholder.classList.contains('library-card-thumb-placeholder')) {
+          placeholder.style.display = 'none';
+        }
+        cardImg.src = freshUrl;
+      }
+    }
+  }
+}
+
+async function submitSlideEdit(evt, source) {
+  evt.preventDefault();
+  const isLive = source === 'live';
+  const jobId = isLive ? state.jobId : state.viewingJobId;
+  const slideNum = isLive ? state.selectedLiveSlideNum : state.selectedSlideNum;
+  const input = document.getElementById(isLive ? 'log-slide-edit-input' : 'slides-slide-edit-input');
+  if (!jobId || slideNum == null || !input) return;
+
+  const prompt = input.value.trim();
+  if (!prompt) return;
+
+  const key = `${jobId}:${slideNum}`;
+  if (slideEditingKeys.has(key)) return;
+
+  slideEditingKeys.add(key);
+  clearSlideEditFeedback(source);
+  updateSlideEditVisibility();
+
+  try {
+    const resp = await fetch(`/jobs/${jobId}/slides/${slideNum}/edit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt }),
+    });
+
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch (_) {}
+
+    if (!resp.ok) {
+      const detail = (data && data.detail) || `Failed to edit slide (HTTP ${resp.status})`;
+      throw new Error(detail);
+    }
+
+    delete slideEditDrafts[key];
+
+    if (state.jobId === jobId && state.selectedLiveSlideNum === slideNum) {
+      const logInput = document.getElementById('log-slide-edit-input');
+      if (logInput) logInput.value = '';
+    }
+    if (state.viewingJobId === jobId && state.selectedSlideNum === slideNum) {
+      const slidesInput = document.getElementById('slides-slide-edit-input');
+      if (slidesInput) slidesInput.value = '';
+    }
+
+    const bustTs = (data && data.updated_at) || Date.now();
+    refreshSlideImage(jobId, slideNum, bustTs);
+
+    if ((isLive && state.jobId === jobId && state.selectedLiveSlideNum === slideNum) ||
+        (!isLive && state.viewingJobId === jobId && state.selectedSlideNum === slideNum)) {
+      showSlideEditFeedback(source, '✓ Updated');
+    }
+  } catch (err) {
+    showToast(err.message || 'Failed to edit slide');
+  } finally {
+    slideEditingKeys.delete(key);
+    updateSlideEditVisibility();
   }
 }
 
@@ -3517,8 +3952,26 @@ function resetMonitor() {
   }
 
   state.slideCount = 0;
+  state.selectedLiveSlideNum = null;
+  state.selectedSlideNum = null;
+  state.viewingJobId = null;
+  state.viewingJobStatus = null;
+  state.viewingIsExample = false;
   state.confirmData = null;
   state.downloadUrl = null;
+  const logEditInput = document.getElementById('log-slide-edit-input');
+  if (logEditInput) {
+    logEditInput.value = '';
+    logEditInput.placeholder = 'Edit this slide with a prompt…';
+  }
+  const slidesEditInput = document.getElementById('slides-slide-edit-input');
+  if (slidesEditInput) {
+    slidesEditInput.value = '';
+    slidesEditInput.placeholder = 'Edit this slide with a prompt…';
+  }
+  clearSlideEditFeedback('live');
+  clearSlideEditFeedback('slides');
+  updateSlideEditVisibility();
   localStorage.removeItem('pptmaster_active_job');
 }
 
@@ -3803,6 +4256,18 @@ async function deletePresentation(jobId) {
       resetMonitor();
     }
 
+    // If the deleted job is currently open in the Slides tab, clear its edit state
+    if (state.viewingJobId === jobId) {
+      state.viewingJobId = null;
+      state.viewingJobStatus = null;
+      state.viewingIsExample = false;
+      state.selectedSlideNum = null;
+      clearSlideEditFeedback('slides');
+      const slidesEditInput = document.getElementById('slides-slide-edit-input');
+      if (slidesEditInput) slidesEditInput.value = '';
+      updateSlideEditVisibility();
+    }
+
   } catch (err) {
     showToast(`Delete failed: ${err.message}`);
   }
@@ -3825,20 +4290,35 @@ async function loadJobSlides(jobId) {
   const viewerEmpty = document.getElementById('slide-viewer-empty');
   if (viewerEmpty) viewerEmpty.style.display = 'flex';
   state.slideCount = 0;
+  state.viewingJobId = jobId;
+  state.viewingJobStatus = null;
+  state.viewingIsExample = false;
+  state.selectedSlideNum = null;
+  clearSlideEditFeedback('slides');
+  updateSlideEditVisibility();
   document.getElementById('slides-badge').style.display = 'none';
   document.getElementById('slides-badge').textContent = '0';
 
-  // Fetch job metadata to get slide_count.
+  // Fetch job metadata to get slide_count, status, and example flag.
   // GET /jobs/{job_id} now falls back to orphan project dirs and example dirs,
   // so this works for both real jobs and example/synthetic entries.
   let slideCount = 0;
+  let jobStatus = 'done';
+  let isExample = false;
   try {
     const resp = await fetch(`/jobs/${jobId}`);
     if (resp.ok) {
       const job = await resp.json();
       slideCount = job.slide_count || 0;
+      jobStatus = job.status || 'done';
+      isExample = Boolean(job.is_example);
     }
   } catch (_) { /* fall through to probe */ }
+
+  state.viewingJobId = jobId;
+  state.viewingJobStatus = jobStatus;
+  state.viewingIsExample = isExample;
+  updateSlideEditVisibility();
 
   // If slide_count is 0 or unknown, probe until 404 using GET
   // (HEAD is not supported by the slides endpoint).

@@ -399,6 +399,12 @@ def _system_prompt(project: Path, lock_info: dict[str, Any], level: int) -> str:
     return "\n\n---\n\n".join(p for p in parts if p.strip())
 
 
+def _extract_viewbox_from_svg(svg_text: str) -> str:
+    """Extract the viewBox attribute value from an SVG string, or '' if absent."""
+    m = re.search(r'viewBox="([^"]+)"', svg_text or "")
+    return m.group(1).strip() if m else ""
+
+
 def _viewbox_wh(lock_info: dict[str, Any]) -> tuple[float, float]:
     m = re.match(r"\s*0\s+0\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)", lock_info.get("viewBox", "") or "")
     return (float(m.group(1)), float(m.group(2))) if m else (1280.0, 720.0)
@@ -516,6 +522,8 @@ def build_slide_messages(
     confirm_result: Any = None,
     *,
     slide_spec: str | None = None,
+    current_svg: str | None = None,
+    edit_prompt: str | None = None,
 ) -> list[dict[str, str]]:
     """Build the ``[system, user]`` messages for one slide (with the size guard)."""
     project = Path(project_path)
@@ -596,11 +604,40 @@ def build_slide_messages(
     if calibration_raw.strip():
         calibration_text = f"<text_calibration>\n{calibration_raw[:8000]}\n</text_calibration>\n\n"
 
-    anchors_all = style_anchors(project, fname, max_n=1, cap=3500)
+    is_edit = bool(current_svg and edit_prompt)
+    if is_edit and not lock_info.get("viewBox"):
+        derived_vb = _extract_viewbox_from_svg(current_svg or "")
+        if derived_vb:
+            lock_info = dict(lock_info, viewBox=derived_vb)
+
+    anchors_all = [] if is_edit else style_anchors(project, fname, max_n=1, cap=3500)
     compact = compact_prompt_enabled()
     total_pages = max(outline) if outline else slide_number
     chrome = chrome_contract(slide_number, total_pages, lock_info, brief_text, bool(layout_svg))
-    native_interface_text = _native_data_interface_block() if _NATIVE_READY_YES_RE.search(brief_text or "") else ""
+    needs_native = bool(_NATIVE_READY_YES_RE.search(brief_text or "")) or (
+        bool(current_svg) and "data-pptx-replace-with=" in (current_svg or "")
+    )
+    native_interface_text = _native_data_interface_block() if needs_native else ""
+
+    edit_blocks = ""
+    if is_edit:
+        edit_blocks = (
+            f"<current_svg>\n{current_svg}\n</current_svg>\n\n"
+            f"<edit_request>\n{(edit_prompt or '')[:4000]}\n</edit_request>\n\n"
+        )
+
+    final_instruction = (
+        "You are EDITING an existing SVG slide. Preserve the existing layout, coordinates, header/footer chrome, "
+        "palette, icons, images, and any native chart/table markers EXCEPT where <edit_request> specifically asks "
+        "for changes. Keep all v7.1.0 SVG rules (valid XML, root lang/font-family, data-pptx-bounds on root content "
+        "<g>, exact Native-ready keys and projected chart/table metadata if edited). Return ONLY the complete "
+        "updated <svg>...</svg> element (no notes, no markdown fences, no commentary)."
+        if is_edit
+        else (
+            f"Generate slide {slide_number} now. Reply with the <svg> element"
+            + (" followed by <notes>." if with_notes else " only.")
+        )
+    )
 
     def _assemble(level: int) -> list[dict[str, str]]:
         spec = _trim_design_spec(design_spec, drop_tail=level >= 1 or compact, drop_outline=compact and bool(brief))
@@ -615,8 +652,7 @@ def build_slide_messages(
             f"<design_spec.md>\n{spec}\n</design_spec.md>\n\n"
             f"<image_facts>\n{image_facts(project, lock_info)}\n</image_facts>\n\n"
             f"{calibration_text}{confirm_text}{chrome}{native_interface_text}{anchor_text}{this_page_text}\n\n"
-            f"Generate slide {slide_number} now. Reply with the <svg> element"
-            + (" followed by <notes>." if with_notes else " only.")
+            f"{edit_blocks}{final_instruction}"
         )
         return [{"role": "system", "content": _system_prompt(project, lock_info, level)}, {"role": "user", "content": user}]
 
@@ -880,8 +916,11 @@ def _write_final_quality_report(project: Path) -> tuple[bool, list[str]]:
     checker = SKILL_DIR / "scripts" / "svg_quality_checker.py"
     if not checker.is_file():
         return False, []
+    cmd = [sys.executable, str(checker), str(project), "--canonical-authoring", "--stage", "final", "--json"]
+    if not (project / "spec_lock.md").is_file():
+        cmd.append("--quick-generate")
     proc = subprocess.run(
-        [sys.executable, str(checker), str(project), "--canonical-authoring", "--stage", "final", "--json"],
+        cmd,
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -1334,3 +1373,163 @@ async def generate_slides_batch(args: dict[str, Any], *, job_id: str, store: Any
     if blocking_issues:
         result["quality_blocking_errors"] = blocking_issues[:8]
     return result
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Per-slide edit
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+async def edit_slide_svg(
+    project_path: str | Path,
+    slide_number: int,
+    prompt: str,
+    *,
+    filename: str,
+    job_id: str,
+    store: Any,
+    ctx: Any,
+) -> dict[str, Any]:
+    """Surgically edit an existing slide SVG using a user prompt."""
+    project = _resolve_project(str(project_path))
+    if project is None:
+        return {"status": "failed", "error": "project_path must be inside /app/projects"}
+
+    safe_name = Path(filename).name
+    svg_path = project / "svg_output" / safe_name
+    if not svg_path.is_file():
+        svg_path = project / "svg_final" / safe_name
+    if not svg_path.is_file():
+        return {"status": "failed", "error": "Slide SVG not found"}
+
+    original_svg = await asyncio.to_thread(svg_path.read_text, encoding="utf-8")
+    label = f"Slide {slide_number:02d} edit"
+
+    messages = await asyncio.to_thread(
+        build_slide_messages,
+        project,
+        slide_number,
+        filename=svg_path.name,
+        with_notes=False,
+        current_svg=original_svg,
+        edit_prompt=prompt,
+    )
+
+    try:
+        text, finish = await _llm(ctx, messages, job_id=job_id, store=store, label=label)
+        svg, _ = extract_svg_notes(text)
+        # Single truncation-recovery pass (matching _generate_one)
+        if finish == "length" or svg is None:
+            if "</svg>" not in text:
+                await store.append_log(job_id, f"[{label}] output truncated/unclosed; continuing\n")
+                cont_msgs = messages + [
+                    {"role": "assistant", "content": text},
+                    {"role": "user", "content": "Continue EXACTLY where you stopped; output only the remaining characters (no repetition, no fences)."},
+                ]
+                more, _finish2 = await _llm(ctx, cont_msgs, job_id=job_id, store=store, label=label)
+                text = text + more
+                svg, _ = extract_svg_notes(text)
+    except LLMCancelled:
+        return {"status": "cancelled", "slide_number": slide_number}
+    except Exception as exc:
+        return {"status": "failed", "slide_number": slide_number, "error": f"LLM call failed: {str(exc)[:200]}"}
+
+    if not svg:
+        return {
+            "status": "failed",
+            "slide_number": slide_number,
+            "error": "Model did not return a valid <svg> element",
+        }
+
+    await asyncio.to_thread(_atomic_write, svg_path, svg)
+    stamp_ok, stamp_msg = await asyncio.to_thread(_stamp_native_fallbacks, svg_path)
+    stamped_text = await asyncio.to_thread(_read, svg_path)
+    if stamped_text and stamped_text != svg:
+        svg = stamped_text
+
+    _, lock_info = await asyncio.to_thread(read_spec_lock, project)
+    exp_vb = lock_info.get("viewBox") or _extract_viewbox_from_svg(original_svg) or None
+    qc = await asyncio.to_thread(_run_quality_check, svg_path, exp_vb)
+    if not stamp_ok and stamp_msg:
+        qc["errors"].insert(0, f"Native fallback stamp failed: {stamp_msg}")
+    corrected = False
+
+    for pass_idx in range(2):
+        if not qc["errors"] or store.is_cancelled(job_id):
+            break
+        has_native_blocker = any(_NATIVE_EXPORT_BLOCKER in str(e) for e in qc["errors"])
+        if pass_idx > 0 and not has_native_blocker:
+            break
+        await store.append_log(
+            job_id,
+            f"[{label}] {len(qc['errors'])} quality error(s); running self-correction pass {pass_idx + 1}\n",
+        )
+        fix_prompt = (
+            "The SVG failed the quality check. Fix ONLY these errors and return the full corrected <svg>...</svg> (no notes, no commentary):\n"
+            + "\n".join(f"- {e}" for e in qc["errors"][:20])
+        )
+        if has_native_blocker:
+            fix_prompt += "\n\n" + _NATIVE_FIX_REMINDER
+        fix_msgs = messages + [
+            {"role": "assistant", "content": svg},
+            {"role": "user", "content": fix_prompt},
+        ]
+        try:
+            fixed_text, _ = await _llm(ctx, fix_msgs, job_id=job_id, store=store, label=label)
+            fixed_svg, _ = extract_svg_notes(fixed_text)
+            if not fixed_svg:
+                break
+            backup = svg
+            await asyncio.to_thread(_atomic_write, svg_path, fixed_svg)
+            stamp_ok2, stamp_msg2 = await asyncio.to_thread(_stamp_native_fallbacks, svg_path)
+            stamped_fixed = await asyncio.to_thread(_read, svg_path)
+            if stamped_fixed and stamped_fixed != fixed_svg:
+                fixed_svg = stamped_fixed
+            qc2 = await asyncio.to_thread(_run_quality_check, svg_path, exp_vb)
+            if not stamp_ok2 and stamp_msg2:
+                qc2["errors"].insert(0, f"Native fallback stamp failed: {stamp_msg2}")
+            corrected = True
+            if len(qc2["errors"]) <= len(qc["errors"]):
+                qc = qc2
+                svg = fixed_svg
+            else:
+                await asyncio.to_thread(_atomic_write, svg_path, backup)
+                break
+        except LLMCancelled:
+            return {"status": "cancelled", "slide_number": slide_number}
+        except Exception as exc:
+            await store.append_log(job_id, f"[{label}] self-correction failed: {str(exc)[:160]}\n")
+            break
+
+    if (project / "svg_final").is_dir() and svg_path.parent.name == "svg_output":
+        finalizer = SKILL_DIR / "scripts" / "finalize_svg.py"
+        if finalizer.is_file():
+            try:
+                await asyncio.to_thread(
+                    subprocess.run,
+                    [sys.executable, str(finalizer), str(project)],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+            except Exception:
+                pass
+
+    if (project / "validation" / "svg_quality_report.json").is_file():
+        try:
+            await asyncio.to_thread(_write_final_quality_report, project)
+        except Exception:
+            pass
+
+    status: dict[str, Any] = {
+        "status": "ok" if not qc["errors"] else "ok_with_errors",
+        "slide_number": slide_number,
+        "svg_path": str(svg_path),
+        "bytes": len(svg.encode("utf-8")),
+        "quality": {"errors": len(qc["errors"]), "warnings": len(qc["warnings"])},
+        "corrected": corrected,
+    }
+    if qc["errors"]:
+        status["errors"] = _short(qc["errors"])
+    return status

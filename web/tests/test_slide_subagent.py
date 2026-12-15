@@ -1420,6 +1420,132 @@ def test_auto_native_charts_tables_resolution():
         finally:
             srv.store = orig_store
 
+
+def test_edit_slide_svg_and_messages():
+    # 1. build_slide_messages in edit mode (including absent spec_lock.md and native table marker)
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        proj = _make_project(tmp, keep_svgs=True)
+        (proj / "spec_lock.md").unlink()
+
+        svg_1024 = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 768" width="1024" height="768">'
+            '<rect width="1024" height="768" fill="#F5F1E8"/>'
+            '<text x="80" y="140" font-family="Arial" font-size="40" fill="#1A1A1A">Title</text></svg>'
+        )
+        msgs = ss.build_slide_messages(
+            proj,
+            2,
+            filename="02_content.svg",
+            with_notes=False,
+            current_svg=svg_1024,
+            edit_prompt="Make title crimson",
+        )
+        assert [m["role"] for m in msgs] == ["system", "user"]
+        user = msgs[1]["content"]
+        assert "<current_svg>" in user and svg_1024 in user
+        assert "<edit_request>" in user and "Make title crimson" in user
+        assert "<style_anchors>" not in user
+        assert "canvas: 1024x768" in user, "viewBox should be derived from current_svg when spec_lock.md is absent"
+        assert "<native_data_interface>" not in user
+
+        table_svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">'
+            '<rect width="1280" height="720" fill="#FFFFFF"/>'
+            '<g id="t1" data-pptx-bounds="80 140 1120 300" data-pptx-replace-with="table">'
+            '<rect x="80" y="140" width="1120" height="300" fill="#F8FAF8"/></g></svg>'
+        )
+        msgs_native = ss.build_slide_messages(
+            proj,
+            2,
+            filename="02_content.svg",
+            with_notes=False,
+            current_svg=table_svg,
+            edit_prompt="Make title crimson",
+        )
+        user_native = msgs_native[1]["content"]
+        assert "<native_data_interface>" in user_native
+        assert "<style_anchors>" not in user_native
+
+    # 2. edit_slide_svg with mocked _llm: happy path, invalid LLM response, and path guard
+    old_projects_dir = ss.PROJECTS_DIR
+    old_llm = ss._llm
+    try:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            _setup(tmp)
+            proj = _make_project(tmp)
+            target = proj / "svg_output" / "02_content.svg"
+            target.write_text(GOOD_SVG, encoding="utf-8")
+
+            edited_svg = GOOD_SVG.replace('fill="#1A1A1A"', 'fill="#DC143C"')
+            replies: list[tuple[str, str]] = [(edited_svg, "stop")]
+            llm_calls: list[list[dict[str, str]]] = []
+
+            async def fake_llm(ctx, messages, *, job_id, store, label, max_tokens=None):
+                llm_calls.append(messages)
+                return replies.pop(0) if replies else ("no svg here", "stop")
+
+            ss._llm = fake_llm
+            store = FakeStore()
+            ctx = ToolContext(client=None, model="claude-test")
+
+            # Happy path: atomic update, ok status, silent store untouched
+            res = _run(
+                ss.edit_slide_svg(
+                    proj,
+                    2,
+                    "Make title crimson",
+                    filename="02_content.svg",
+                    job_id="j-edit",
+                    store=store,
+                    ctx=ctx,
+                )
+            )
+            assert res["status"] in ("ok", "ok_with_errors"), res
+            assert res["status"] == "ok", res
+            assert target.read_text(encoding="utf-8") == edited_svg
+            assert not list((proj / "svg_output").glob(".*.tmp"))
+            assert store.logs == [] and store.events == [] and store.project_path is None
+            assert len(llm_calls) == 1
+            assert "<current_svg>" in llm_calls[0][1]["content"]
+            assert "Make title crimson" in llm_calls[0][1]["content"]
+
+            # Invalid LLM response (no <svg>): failed status and original SVG preserved on disk
+            before_invalid = target.read_text(encoding="utf-8")
+            replies = [("Sorry, no SVG returned.", "stop"), ("Still not an SVG.", "stop")]
+            res_bad = _run(
+                ss.edit_slide_svg(
+                    proj,
+                    2,
+                    "Break it",
+                    filename="02_content.svg",
+                    job_id="j-edit",
+                    store=store,
+                    ctx=ctx,
+                )
+            )
+            assert res_bad["status"] == "failed", res_bad
+            assert target.read_text(encoding="utf-8") == before_invalid
+
+            # Rejects paths outside PROJECTS_DIR
+            for outside in ("/etc", str(proj / ".." / "..")):
+                res_out = _run(
+                    ss.edit_slide_svg(
+                        outside,
+                        1,
+                        "Make title crimson",
+                        filename="01_cover.svg",
+                        job_id="j-edit",
+                        store=store,
+                        ctx=ctx,
+                    )
+                )
+                assert res_out["status"] == "failed", (outside, res_out)
+    finally:
+        ss._llm = old_llm
+        ss.PROJECTS_DIR = old_projects_dir
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

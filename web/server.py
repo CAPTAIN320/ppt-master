@@ -27,16 +27,20 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import aiofiles
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
+from . import slide_subagent
 from .agent_runner import run_job
 from .job_store import JobStore, log_event_is_stale
+from .tools import ToolContext
 
 app = FastAPI(title="PPT Master", version="1.0.0")
 
@@ -203,13 +207,16 @@ async def get_job(job_id: str):
         job_summary = {k: v for k, v in job.items() if k != "log"}
         if job_summary.get("status") == "done" and "download_url" not in job_summary:
             job_summary["download_url"] = f"/jobs/{job_id}/download"
+        job_summary["is_example"] = False
         return JSONResponse(job_summary)
 
     # Fallback 1: orphan project directory (synthetic entry, not in DB)
+    is_example = False
     proj_dir = REPO_ROOT / "projects" / job_id
     if not proj_dir.is_dir():
         # Fallback 2: example directory
         proj_dir = EXAMPLES_DIR / job_id
+        is_example = True
     if not proj_dir.is_dir():
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -235,6 +242,7 @@ async def get_job(job_id: str):
             "duration_seconds": None,
             "download_url": f"/jobs/{job_id}/download",
             "synthetic": True,
+            "is_example": is_example,
         }
     )
 
@@ -372,7 +380,124 @@ async def get_slide(job_id: str, slide_number: int):
     svg_file = svgs[slide_number - 1]
     svg_text = svg_file.read_text(encoding="utf-8")
     svg_text = _inline_svg_images(svg_text, svg_file.parent)
-    return Response(content=svg_text, media_type="image/svg+xml")
+    return Response(content=svg_text, media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
+# ── Per-slide prompt editing ──────────────────────────────────────────────────
+
+
+class _SilentEditStore:
+    """No-op store adapter for post-generation slide edits so generation logs/WS are untouched."""
+
+    def __init__(self, inner: Any):
+        self._inner = inner
+
+    def is_cancelled(self, job_id: str) -> bool:
+        return False
+
+    def get_confirm_result(self, job_id: str) -> Any:
+        return self._inner.get_confirm_result(job_id)
+
+    def set_project_path(self, job_id: str, p: str) -> None:
+        return None
+
+    async def append_log(self, job_id: str, text: str) -> None:
+        return None
+
+    async def push_event(self, job_id: str, event: dict) -> None:
+        return None
+
+
+_slide_edit_locks: dict[tuple[str, int], asyncio.Lock] = {}
+
+
+class SlideEditRequest(BaseModel):
+    prompt: str
+    model: Optional[str] = None
+
+
+@app.post("/jobs/{job_id}/slides/{slide_number}/edit")
+async def edit_slide(job_id: str, slide_number: int, body: SlideEditRequest):
+    """Apply a surgical user prompt edit to a single slide SVG."""
+    prompt = body.prompt.strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="Edit prompt cannot be empty")
+    if len(prompt) > 4000:
+        raise HTTPException(status_code=400, detail="Edit prompt is too long (max 4000 chars)")
+
+    job = store.get_job(job_id)
+    proj_dir = _resolve_proj_dir(job_id)
+
+    resolved_proj = proj_dir.resolve()
+    examples_root = EXAMPLES_DIR.resolve()
+    projects_root = (REPO_ROOT / "projects").resolve()
+    if resolved_proj.is_relative_to(examples_root) or not resolved_proj.is_relative_to(projects_root):
+        raise HTTPException(status_code=403, detail="Example decks are read-only and cannot be edited")
+
+    if job is not None and job.get("status") != "done":
+        raise HTTPException(
+            status_code=409,
+            detail="Slide editing is only available after the presentation finishes generating",
+        )
+
+    svg_dir = proj_dir / "svg_output"
+    if not svg_dir.exists():
+        svg_dir = proj_dir / "svg_final"
+    if not svg_dir.exists():
+        raise HTTPException(status_code=404, detail="No SVG slides found for this job")
+
+    svgs = sorted(svg_dir.glob("*.svg"))
+    if slide_number < 1 or slide_number > len(svgs):
+        raise HTTPException(status_code=404, detail=f"Slide {slide_number} not found")
+    svg_file = svgs[slide_number - 1]
+
+    lock = _slide_edit_locks.setdefault((job_id, slide_number), asyncio.Lock())
+    if lock.locked():
+        raise HTTPException(status_code=409, detail="An edit is already in progress for this slide")
+
+    from openai import AsyncOpenAI
+
+    async with lock:
+        agent_api_key = os.environ.get("AGENT_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
+        agent_base_url = os.environ.get("AGENT_BASE_URL") or os.environ.get("OPENAI_BASE_URL", "")
+        client = AsyncOpenAI(
+            api_key=agent_api_key,
+            base_url=agent_base_url,
+            default_headers={"User-Agent": "ppt-master/1.0"},
+        )
+        model = (
+            body.model
+            or (job.get("model") if job else None)
+            or os.environ.get("AGENT_MODEL", "gemini-4-hydrogen-long")
+        )
+        ctx = ToolContext(
+            client=client,
+            model=model,
+            slide_model=os.environ.get("SLIDE_SUBAGENT_MODEL") or None,
+        )
+        res = await slide_subagent.edit_slide_svg(
+            proj_dir,
+            slide_number,
+            prompt,
+            filename=svg_file.name,
+            job_id=job_id,
+            store=_SilentEditStore(store),
+            ctx=ctx,
+        )
+
+    if res.get("status") == "failed":
+        raise HTTPException(status_code=500, detail=res.get("error", "Slide edit failed"))
+
+    ts = int(time.time() * 1000)
+    return {
+        "status": res["status"],
+        "slide_number": slide_number,
+        "url": f"/jobs/{job_id}/slides/{slide_number}?t={ts}",
+        "updated_at": ts,
+        "quality": res.get("quality", {"errors": 0, "warnings": 0}),
+        "corrected": bool(res.get("corrected")),
+        **({"errors": res["errors"]} if res.get("errors") else {}),
+    }
 
 
 # ── Debug endpoint ────────────────────────────────────────────────────────────
