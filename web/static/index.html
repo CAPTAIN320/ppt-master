@@ -3227,6 +3227,8 @@ function selectLiveSlide(slideNum) {
     viewerImg.src = url;
     viewerImg.alt = `Slide ${slideNum}`;
     viewerImg.style.display = 'block';
+    viewerImg.style.cursor = 'zoom-in';
+    viewerImg.onclick = () => openLightbox(url, slideNum, 'live');
   }
 }
 
@@ -3234,13 +3236,15 @@ function selectLiveSlide(slideNum) {
 // Tracks which slide (1-indexed) is currently shown in the lightbox.
 // null means the lightbox is closed.
 let lightboxSlideNum = null;
+let lightboxSource = 'slides';
 
-function openLightbox(url, slideNum) {
+function openLightbox(url, slideNum, source = 'slides') {
   const lb = document.getElementById('lightbox');
   const img = document.getElementById('lightbox-img');
   img.src = url;
   img.alt = `Slide ${slideNum}`;
   lightboxSlideNum = slideNum;
+  lightboxSource = source;
   lb.classList.add('open');
 }
 
@@ -3248,6 +3252,7 @@ function closeLightbox(evt) {
   if (!evt || evt.target === document.getElementById('lightbox') || evt.target === document.getElementById('lightbox-close')) {
     document.getElementById('lightbox').classList.remove('open');
     lightboxSlideNum = null;
+    lightboxSource = 'slides';
   }
 }
 
@@ -3255,6 +3260,12 @@ function closeLightbox(evt) {
 // Returns true if the Slides tab is currently the active tab.
 function isSlidesTabActive() {
   const btn = document.querySelector('[data-tab="slides"]');
+  return btn ? btn.classList.contains('active') : false;
+}
+
+// Returns true if the Log tab is currently the active tab.
+function isLogTabActive() {
+  const btn = document.querySelector('[data-tab="log"]');
   return btn ? btn.classList.contains('active') : false;
 }
 
@@ -3302,25 +3313,65 @@ function navigateSlide(delta) {
   }
 }
 
+/**
+ * Navigate Live Generation preview slides on the Log tab by `delta` (+1 = next, -1 = previous).
+ * - When the lightbox is open: updates the lightbox image and syncs the live strip selection.
+ * - When the lightbox is closed (Log tab active): moves the live strip selection only.
+ */
+function navigateLiveSlide(delta) {
+  const items = Array.from(document.querySelectorAll('.live-strip-item'));
+  if (!items.length) return;
+
+  if (isLightboxOpen()) {
+    let curIdx = items.findIndex(el => parseInt(el.dataset.slideNum, 10) === lightboxSlideNum);
+    if (curIdx === -1) {
+      curIdx = items.findIndex(el => el.classList.contains('selected'));
+      if (curIdx === -1) curIdx = 0;
+    }
+    const nextIdx = Math.max(0, Math.min(items.length - 1, curIdx + delta));
+    if (nextIdx === curIdx) return;
+    const nextItem = items[nextIdx];
+    const nextNum = parseInt(nextItem.dataset.slideNum, 10);
+    const url = nextItem.dataset.url;
+    const img = document.getElementById('lightbox-img');
+    img.src = url;
+    img.alt = `Slide ${nextNum}`;
+    lightboxSlideNum = nextNum;
+    selectLiveSlide(nextNum);
+  } else {
+    let curIdx = items.findIndex(el => el.classList.contains('selected'));
+    if (curIdx === -1) curIdx = items.length - 1;
+    const nextIdx = Math.max(0, Math.min(items.length - 1, curIdx + delta));
+    selectLiveSlide(parseInt(items[nextIdx].dataset.slideNum, 10));
+  }
+}
+
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     closeLightbox({ target: document.getElementById('lightbox') });
     return;
   }
 
-  // Arrow-key navigation — skip when focus is inside a text input
+  // Arrow-key navigation — skip when focus is inside a form control or editable element
   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' ||
       e.key === 'ArrowUp'   || e.key === 'ArrowDown') {
     const tag = (e.target.tagName || '').toUpperCase();
-    const isEditable = tag === 'INPUT' || tag === 'TEXTAREA' ||
+    const isEditable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' ||
                        e.target.isContentEditable;
     if (isEditable) return;
 
-    // Only act when the Slides tab is active or the lightbox is open
-    if (!isSlidesTabActive() && !isLightboxOpen()) return;
+    const delta = (e.key === 'ArrowLeft' || e.key === 'ArrowUp') ? -1 : 1;
 
-    e.preventDefault(); // prevent page scroll
-    navigateSlide((e.key === 'ArrowLeft' || e.key === 'ArrowUp') ? -1 : 1);
+    if (isLightboxOpen()) {
+      e.preventDefault();
+      lightboxSource === 'live' ? navigateLiveSlide(delta) : navigateSlide(delta);
+    } else if (isSlidesTabActive() && state.slideCount > 0) {
+      e.preventDefault();
+      navigateSlide(delta);
+    } else if (isLogTabActive() && document.querySelectorAll('.live-strip-item').length > 0) {
+      e.preventDefault();
+      navigateLiveSlide(delta);
+    }
   }
 });
 
