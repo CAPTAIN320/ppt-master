@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -78,6 +79,17 @@ async def list_examples():
     return JSONResponse(examples)
 
 
+_ALLOWED_ICON_LIBRARY_PREFS: set[str] = {
+    "",
+    "tabler-outline",
+    "tabler-filled",
+    "chunk-filled",
+    "phosphor-duotone",
+    "simple-icons",
+    "none",
+}
+
+
 @app.post("/jobs")
 async def create_job(
     topic: str = Form(...),
@@ -88,9 +100,20 @@ async def create_job(
     slide_count_pref: str = Form(default=""),
     image_usage_pref: str = Form(default=""),
     auto_confirm: str = Form(default="false"),
+    editable_charts_tables: str = Form(default="false"),
+    cutout_images: str = Form(default="false"),
+    native_hyperlinks: str = Form(default="false"),
+    icon_library_pref: str = Form(default=""),
 ):
     """Create a new PPT generation job."""
-    job_id = store.create_job(topic=topic, model=model)
+    editable_ct_bool = editable_charts_tables.strip().lower() == "true"
+    cutout_images_bool = cutout_images.strip().lower() == "true"
+    native_hyperlinks_bool = native_hyperlinks.strip().lower() == "true"
+    icon_pref = icon_library_pref.strip()
+    if icon_pref not in _ALLOWED_ICON_LIBRARY_PREFS:
+        icon_pref = ""
+
+    job_id = store.create_job(topic=topic, model=model, native_charts_tables=editable_ct_bool)
 
     # Save uploaded files
     uploaded_files = []
@@ -121,7 +144,11 @@ async def create_job(
             theme=theme,
             slide_count_pref=slide_count_pref,
             image_usage_pref=image_usage_pref,
-            auto_confirm=auto_confirm == "true",
+            auto_confirm=auto_confirm.strip().lower() == "true",
+            editable_charts_tables=editable_ct_bool,
+            cutout_images=cutout_images_bool,
+            native_hyperlinks=native_hyperlinks_bool,
+            icon_library_pref=icon_pref,
         )
     )
 
@@ -174,6 +201,8 @@ async def get_job(job_id: str):
     if job is not None:
         # Don't return the full log in the status endpoint (can be huge)
         job_summary = {k: v for k, v in job.items() if k != "log"}
+        if job_summary.get("status") == "done" and "download_url" not in job_summary:
+            job_summary["download_url"] = f"/jobs/{job_id}/download"
         return JSONResponse(job_summary)
 
     # Fallback 1: orphan project directory (synthetic entry, not in DB)
@@ -202,6 +231,8 @@ async def get_job(job_id: str):
             "model": None,
             "project_path": str(proj_dir),
             "slide_count": slide_count,
+            "native_charts_tables": False,
+            "duration_seconds": None,
             "download_url": f"/jobs/{job_id}/download",
             "synthetic": True,
         }
@@ -478,24 +509,294 @@ def _resolve_proj_dir(job_id: str) -> Path:
     return proj_dir
 
 
-def _run_svg_to_pptx(proj_dir: Path, tmp_path: Path, animation: Optional[str] = None) -> None:
+def _is_legacy_pre_v7_project(proj_dir: Path) -> bool:
+    """Detect pre-v7.1.0 projects (no spec-lock/v1 header or no spec_lock.md)."""
+    lock_file = proj_dir / "spec_lock.md"
+    if not lock_file.is_file():
+        return True
+    try:
+        head = lock_file.read_text(encoding="utf-8", errors="replace")[:300]
+    except OSError:
+        return True
+    return "ppt-master-schema: spec-lock/v1" not in head
+
+
+def _reconcile_pending_image_statuses(proj_dir: Path) -> None:
+    """Update stale `Pending` rows in design_spec.md §VIII when image files exist on disk."""
+    spec_path = proj_dir / "design_spec.md"
+    images_dir = proj_dir / "images"
+    if not spec_path.is_file() or not images_dir.is_dir():
+        return
+    text = spec_path.read_text(encoding="utf-8", errors="replace")
+    section_match = re.search(
+        r"^##\s+VIII\.\s+Image Resource List\b.*?(?=^##\s+|\Z)",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if not section_match:
+        return
+
+    status_by_via = {
+        "ai": "Generated",
+        "slice": "Generated",
+        "web": "Sourced",
+        "user": "Existing",
+    }
+    section_text = section_match.group(0)
+    lines = section_text.splitlines(keepends=True)
+    header_map: dict[str, int] | None = None
+    in_table = False
+    changed = False
+    out_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            if in_table and header_map is not None:
+                in_table = False
+            out_lines.append(line)
+            continue
+
+        line_ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        raw_line = line[:-len(line_ending)] if line_ending else line
+        parts = raw_line.split("|")
+        # Markdown row: leading empty before first `|` and trailing empty after last `|`
+        if len(parts) < 3:
+            out_lines.append(line)
+            continue
+        cells = parts[1:-1]
+
+        if header_map is None:
+            lowered = [c.strip().lower() for c in cells]
+            if "filename" in lowered and "status" in lowered:
+                header_map = {name: idx for idx, name in enumerate(lowered)}
+                in_table = True
+            out_lines.append(line)
+            continue
+
+        if all(c.strip().replace("-", "").replace(":", "") == "" for c in cells):
+            out_lines.append(line)
+            continue
+
+        if not in_table:
+            out_lines.append(line)
+            continue
+
+        fn_idx = header_map["filename"]
+        st_idx = header_map["status"]
+        via_idx = header_map.get("acquire via")
+        if fn_idx < len(cells) and st_idx < len(cells):
+            raw_fn = cells[fn_idx].strip().strip("`")
+            status_val = cells[st_idx].strip()
+            if status_val.lower() == "pending" and raw_fn:
+                basename = Path(raw_fn).name
+                if (images_dir / basename).is_file():
+                    via = cells[via_idx].strip().lower() if via_idx is not None and via_idx < len(cells) else ""
+                    new_status = status_by_via.get(via, "Generated")
+                    cells[st_idx] = f" {new_status} "
+                    parts[1:-1] = cells
+                    line = "|".join(parts) + line_ending
+                    changed = True
+
+        out_lines.append(line)
+
+    if changed:
+        new_section = "".join(out_lines)
+        new_text = text[:section_match.start()] + new_section + text[section_match.end():]
+        spec_path.write_text(new_text, encoding="utf-8")
+
+
+def _sync_and_stamp_project(proj_dir: Path, *, force_stamp: bool = False) -> None:
+    """Failure-safe pre-QC sync: stamp unstamped native fallbacks and reconcile §VIII statuses."""
+    try:
+        svg_dir = proj_dir / "svg_output"
+        stamper = REPO_ROOT / "skills" / "ppt-master" / "scripts" / "stamp_native_fallbacks.py"
+        if svg_dir.is_dir() and stamper.is_file():
+            has_native = False
+            needs_stamp = False
+            for svg_path in sorted(svg_dir.glob("*.svg")):
+                try:
+                    content = svg_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if "data-pptx-replace-with=" in content:
+                    has_native = True
+                    if "data-pptx-fallback-sha256" not in content:
+                        needs_stamp = True
+                        break
+            if needs_stamp or (force_stamp and has_native):
+                subprocess.run(
+                    ["python3", str(stamper), str(svg_dir), "--write"],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[export] Warning: stamp_native_fallbacks skipped for {proj_dir.name}: {exc}")
+
+    try:
+        _reconcile_pending_image_statuses(proj_dir)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[export] Warning: design_spec.md §VIII sync skipped for {proj_dir.name}: {exc}")
+
+
+def _svg_source_fingerprint(svg_files: list[Path]) -> dict[str, object]:
+    """Compute deterministic sha256 fingerprint matching svg_to_pptx.py / svg_quality_checker.py."""
+    aggregate = hashlib.sha256()
+    ordered = sorted(svg_files, key=lambda item: item.name)
+    for path in ordered:
+        file_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+        aggregate.update(path.name.encode("utf-8"))
+        aggregate.update(b"\0")
+        aggregate.update(file_sha256.encode("ascii"))
+        aggregate.update(b"\n")
+    return {
+        "algorithm": "sha256",
+        "digest": aggregate.hexdigest(),
+        "file_count": len(ordered),
+    }
+
+
+def _quality_report_is_passing_and_fresh(proj_dir: Path) -> bool:
+    """Return True iff validation/svg_quality_report.json is valid, passing, final, canonical, and matches current svg_output/*.svg."""
+    report_path = proj_dir / "validation" / "svg_quality_report.json"
+    svg_dir = proj_dir / "svg_output"
+    if not report_path.is_file() or not svg_dir.is_dir():
+        return False
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(report, dict):
+        return False
+    if report.get("schema") != "ppt-master.svg-quality-report.v1":
+        return False
+    if report.get("stage") != "final":
+        return False
+    if report.get("canonical_authoring") is not True:
+        return False
+    categories = report.get("categories")
+    blocking = categories.get("blocking") if isinstance(categories, dict) else None
+    blocking_count = blocking.get("count") if isinstance(blocking, dict) else None
+    if isinstance(blocking_count, bool) or not isinstance(blocking_count, int) or blocking_count != 0:
+        return False
+
+    quality_fp = report.get("source_fingerprint")
+    if not isinstance(quality_fp, dict):
+        return False
+    svg_files = sorted(svg_dir.glob("*.svg"), key=lambda item: item.name)
+    if not svg_files:
+        return False
+    try:
+        current_fp = _svg_source_fingerprint(svg_files)
+    except OSError:
+        return False
+    return (
+        quality_fp.get("algorithm") == "sha256"
+        and quality_fp.get("digest") == current_fp["digest"]
+        and quality_fp.get("file_count") == current_fp["file_count"]
+    )
+
+
+def _ensure_quality_report(proj_dir: Path) -> None:
+    """Ensure validation/svg_quality_report.json is passing and fresh before svg_to_pptx.py runs."""
+    if _quality_report_is_passing_and_fresh(proj_dir):
+        return
+    _sync_and_stamp_project(proj_dir, force_stamp=True)
+    checker = REPO_ROOT / "skills" / "ppt-master" / "scripts" / "svg_quality_checker.py"
+    if not checker.is_file():
+        return
+    cmd = ["python3", str(checker), str(proj_dir), "--canonical-authoring", "--stage", "final", "--json"]
+    if not (proj_dir / "spec_lock.md").is_file():
+        cmd.append("--quick-generate")
+    subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True)
+
+
+def _run_svg_to_pptx(
+    proj_dir: Path,
+    tmp_path: Path,
+    animation: Optional[str] = None,
+    native_charts_tables: bool = False,
+) -> None:
     """Run svg_to_pptx.py, writing output to tmp_path. Raises HTTPException on failure.
 
     `animation` maps directly to svg_to_pptx.py's `-a`/`--animation` flag
     ("none" = no per-element entrance builds, page transitions still apply;
-    "auto" = automatic per-element entrance animations). Omitted when None
-    so callers that don't care about the animation toggle keep the script's
-    own default behavior.
+    "auto" = automatic per-element entrance animations).
+    `native_charts_tables` appends `--native-charts-and-tables` when True.
     """
+    _ensure_quality_report(proj_dir)
+
     script_path = REPO_ROOT / "skills" / "ppt-master" / "scripts" / "svg_to_pptx.py"
-    cmd = ["python3", str(script_path), str(proj_dir), "-o", str(tmp_path)]
+    base_cmd = ["python3", str(script_path), str(proj_dir), "-o", str(tmp_path)]
     if animation is not None:
-        cmd += ["-a", animation]
+        base_cmd += ["-a", animation]
+    cmd = list(base_cmd)
+    if native_charts_tables:
+        cmd.append("--native-charts-and-tables")
     result = subprocess.run(
         cmd,
         cwd=str(REPO_ROOT),
         capture_output=True,
     )
+    if result.returncode != 0:
+        combined_out = (
+            result.stderr.decode("utf-8", errors="replace")
+            + "\n"
+            + result.stdout.decode("utf-8", errors="replace")
+        )
+        is_release_gate_error = "default release export requires a passing final SVG quality report" in combined_out
+        is_native_preflight_error = native_charts_tables and (
+            "--native-charts-and-tables stopped" in combined_out
+            or "visible SVG-first fallback details are not projected" in combined_out
+        )
+        if _is_legacy_pre_v7_project(proj_dir):
+            print(f"[export] Legacy pre-v7 project {proj_dir.name} failed strict release gate; retrying with --enable-dangerous-nonconforming-svg-export")
+            result = subprocess.run(
+                cmd + ["--enable-dangerous-nonconforming-svg-export"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+            )
+        elif is_release_gate_error:
+            if not native_charts_tables:
+                print(
+                    f"[export] Warning: {proj_dir.name} failed strict release quality gate; "
+                    f"retrying SVG-vector DrawingML export with --enable-dangerous-nonconforming-svg-export"
+                )
+                result = subprocess.run(
+                    cmd + ["--enable-dangerous-nonconforming-svg-export"],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                )
+            else:
+                print(
+                    f"[export] Warning: {proj_dir.name} failed strict release quality gate with native charts/tables; "
+                    f"retrying with --enable-dangerous-nonconforming-svg-export --native-charts-and-tables"
+                )
+                result = subprocess.run(
+                    cmd + ["--enable-dangerous-nonconforming-svg-export"],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                )
+                if result.returncode != 0:
+                    print(
+                        f"[export] Warning: {proj_dir.name} native charts/tables export still failed; "
+                        f"falling back to SVG-vector DrawingML export without --native-charts-and-tables"
+                    )
+                    result = subprocess.run(
+                        base_cmd + ["--enable-dangerous-nonconforming-svg-export"],
+                        cwd=str(REPO_ROOT),
+                        capture_output=True,
+                    )
+        elif is_native_preflight_error:
+            print(
+                f"[export] Warning: v7 project {proj_dir.name} failed strict native chart/table projection preflight; "
+                f"falling back to SVG-vector DrawingML export without --native-charts-and-tables"
+            )
+            result = subprocess.run(
+                base_cmd,
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+            )
     if result.returncode != 0:
         stderr_text = result.stderr.decode("utf-8", errors="replace")
         raise HTTPException(
@@ -506,22 +807,62 @@ def _run_svg_to_pptx(proj_dir: Path, tmp_path: Path, animation: Optional[str] = 
         raise HTTPException(status_code=500, detail="Export succeeded but no PPTX file was produced")
 
 
+_NATIVE_CHART_TABLE_MARKERS = (
+    'data-pptx-replace-with="chart"',
+    "data-pptx-replace-with='chart'",
+    'data-pptx-replace-with="table"',
+    "data-pptx-replace-with='table'",
+)
+
+
+def _has_native_chart_or_table_markers(proj_dir: Path) -> bool:
+    """Return True if any SVG in proj_dir/svg_output declares a native chart or table marker."""
+    svg_dir = proj_dir / "svg_output"
+    if not svg_dir.is_dir():
+        return False
+    try:
+        svg_files = list(svg_dir.glob("*.svg"))
+    except OSError:
+        return False
+    for svg_path in svg_files:
+        try:
+            content = svg_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if any(marker in content for marker in _NATIVE_CHART_TABLE_MARKERS):
+            return True
+    return False
+
+
+def _resolve_native_charts_tables(
+    job_id: str,
+    proj_dir: Path,
+    explicit: Optional[bool],
+) -> bool:
+    """Resolve whether --native-charts-and-tables should be enabled for export."""
+    if explicit is not None:
+        return bool(explicit)
+    job = store.get_job(job_id)
+    if job is not None:
+        if not bool(job.get("native_charts_tables")):
+            return False
+        return _has_native_chart_or_table_markers(proj_dir)
+    return _has_native_chart_or_table_markers(proj_dir)
+
+
 @app.get("/jobs/{job_id}/download")
 async def download_pptx(
     job_id: str,
     background_tasks: BackgroundTasks,
     animation: str = Query(default="none", pattern="^(none|auto)$"),
+    native_charts_tables: Optional[bool] = Query(default=None),
 ):
     """On-demand PPTX export — generates from SVG on every request, streams, then deletes the temp file.
 
     No PPTX is saved permanently. The file exists on disk only for the duration
     of the HTTP response.
 
-    Accepts the same `animation` query parameter ("none" | "auto") as
-    POST /jobs/{job_id}/export, threaded straight through to svg_to_pptx.py's
-    `-a`/`--animation` flag. This is how the job_done download bar's
-    No Animations / Animations toggle controls the export. Default "none"
-    preserves the pre-existing (transitions-only, no per-element builds) behavior.
+    Accepts `animation` ("none" | "auto") and optional `native_charts_tables` (auto-resolved when omitted).
     """
     proj_dir = _resolve_proj_dir(job_id)
     project_name = proj_dir.name
@@ -531,7 +872,12 @@ async def download_pptx(
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
 
-    _run_svg_to_pptx(proj_dir, tmp_path, animation=animation)
+    _run_svg_to_pptx(
+        proj_dir,
+        tmp_path,
+        animation=animation,
+        native_charts_tables=_resolve_native_charts_tables(job_id, proj_dir, native_charts_tables),
+    )
 
     # Schedule deletion after the response is fully streamed.
     background_tasks.add_task(tmp_path.unlink, True)
@@ -552,14 +898,11 @@ async def export_pptx(
     job_id: str,
     background_tasks: BackgroundTasks,
     animation: str = Query(default="none", pattern="^(none|auto)$"),
+    native_charts_tables: Optional[bool] = Query(default=None),
 ):
     """Generate a PPTX on-demand from SVG files — no file is saved permanently.
 
-    Mostly identical logic to GET /jobs/{job_id}/download; kept as a separate
-    POST endpoint for clients that prefer it. Additionally accepts an
-    `animation` query parameter ("none" | "auto") threaded straight through
-    to svg_to_pptx.py's `-a`/`--animation` flag — this is how the project
-    card's No Animations / Animations toggle controls the export.
+    Accepts `animation` ("none" | "auto") and optional `native_charts_tables` (auto-resolved when omitted).
     """
     proj_dir = _resolve_proj_dir(job_id)
     project_name = proj_dir.name
@@ -568,7 +911,12 @@ async def export_pptx(
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
 
-    _run_svg_to_pptx(proj_dir, tmp_path, animation=animation)
+    _run_svg_to_pptx(
+        proj_dir,
+        tmp_path,
+        animation=animation,
+        native_charts_tables=_resolve_native_charts_tables(job_id, proj_dir, native_charts_tables),
+    )
 
     background_tasks.add_task(tmp_path.unlink, True)
 

@@ -18,6 +18,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -188,17 +189,25 @@ def _flat_value(text: str, key: str) -> str:
 
 
 def read_spec_lock(project_path: str | Path) -> tuple[str, dict[str, Any]]:
-    """Return ``(raw_text, info)`` with mode, visual_style, viewBox and per-page maps."""
+    """Return ``(raw_text, info)`` with mode, visual_style, viewBox, communication, and per-page maps."""
     raw = _read(Path(project_path) / "spec_lock.md")
     sections = _parse_lock(raw)
+    comm = sections.get("communication", {})
+    raw_images = sections.get("images", {})
+    # v7.1.0 images may be pipe-delimited: "images/<file> | source=<via> | crop=<adaptive|no-crop>"
+    clean_images = {k: v.split("|", 1)[0].strip() for k, v in raw_images.items()}
     info: dict[str, Any] = {
         "mode": _flat_value(raw, "mode"),
         "visual_style": _flat_value(raw, "visual_style"),
         "viewBox": sections.get("canvas", {}).get("viewBox", "") or _flat_value(raw, "viewBox"),
+        "primary_language": comm.get("primary_language", "") or _flat_value(raw, "primary_language"),
+        "pptx_structure": sections.get("pptx_structure", {}),
         "page_layouts": sections.get("page_layouts", {}),
+        "page_visualizations": sections.get("page_visualizations", {}),
         "page_charts": sections.get("page_charts", {}),
         "page_rhythm": sections.get("page_rhythm", {}),
-        "images": sections.get("images", {}),
+        "images": clean_images,
+        "images_raw": raw_images,
     }
     return raw, info
 
@@ -359,7 +368,7 @@ def _system_prompt(project: Path, lock_info: dict[str, Any], level: int) -> str:
             return "\n\n---\n\n".join(p for p in parts if p.strip())
     refs = SKILL_DIR / "references"
     exec_text = _read(refs / "executor-base.md")
-    std_text = _read(refs / "shared-standards.md")
+    std_text = _read(refs / "shared-standards-core.md") or _read(refs / "shared-standards.md")
     has_layouts = bool(lock_info.get("page_layouts")) or (project / "templates").is_dir()
 
     exec_nums = {2, 3, 4, 6, 7}
@@ -443,6 +452,61 @@ def chrome_contract(slide_number: int, total: int, lock_info: dict[str, Any], br
     )
 
 
+_NATIVE_READY_YES_RE = re.compile(
+    r"native-ready(?:\*\*|__)?\s*(?:[:：][^\n]*=yes\b|[:：]\s*`?yes`?(?:\s|$)|=yes\b)",
+    re.IGNORECASE,
+)
+
+_NATIVE_EXPORT_BLOCKER = "(blocks --native-charts-and-tables export)"
+_NATIVE_FIX_REMINDER = (
+    'For native table headers use objects {"text":..., "bold":true, "align":"l"|"ctr"|"r"}; '
+    "for native charts project all visible text inside the marker via show_legend, "
+    "axes.value.{minimum,maximum,major_unit}, data_labels:{show_value:true,number_format:...}, "
+    "or companion caption/source."
+)
+
+
+def _native_data_interface_block() -> str:
+    """Return a concise <native_data_interface> reference block for native-ready slides."""
+    raw = _read(SKILL_DIR / "references" / "native-data-interface.md")
+    header = (
+        "CRITICAL NATIVE MARKER RULES:\n"
+        '- For every `<key>=yes` declared in `Native-ready`, wrap the object in '
+        '`<g id="<key>" data-pptx-bounds="x y w h" data-pptx-replace-with="chart|table">` '
+        'with ONE `<metadata type="application/json">` child whose `"name"` equals `<key>` verbatim '
+        '(never rename hyphenated/underscored keys) plus explicit `"x"`, `"y"`, `"width"`, `"height"` (absolute slide coords).\n'
+        "- Keep the complete visible SVG fallback inside the `<g>`. Never apply rotate/skew/matrix transforms to the replacement group.\n"
+        "- Do NOT invent or write `data-pptx-fallback-sha256` — the server stamps it automatically after generation.\n"
+        "\nSVG-FIRST PROJECTION CHECKLIST (MANDATORY FOR `--native-charts-and-tables`):\n"
+        '- Tables (`data-pptx-replace-with="table"`):\n'
+        '  - `columns[]` MUST be cell objects `{"text": "...", "bold": true, "align": "l"|"ctr"|"r"}` — NEVER plain strings if the SVG header is bold or left/right-aligned (OOXML defaults header cells to centered, non-bold!).\n'
+        "  - Project header fill/text (`style.header_fill`, `style.header_text`), body/band fills (`style.body_fill`, `style.band_fill`), col-0 emphasis (`bold`, `color`), `column_widths`, `row_heights`, and per-side `borders` (do NOT set uniform `style.border_color` if SVG only draws horizontal lines).\n"
+        '- Charts (`data-pptx-replace-with="chart"`):\n'
+        '  - EVERY visible `<text>` inside `<g data-pptx-replace-with="chart">` MUST be projected by metadata:\n'
+        '    - Visible legend series names -> `"show_legend": true` (and `"legend_position": "t"|"b"|"r"|"l"`).\n'
+        '    - Visible value/Y-axis tick numbers (e.g. `0, 10, 20, 30, 40`) -> `"axes": {"value": {"minimum": 0, "maximum": 40, "major_unit": 10}}` (ALL THREE of `minimum`, `maximum`, `major_unit` are required; add `"number_format"` if formatted).\n'
+        '    - Visible data value labels (e.g. `16.2`, `5.2`) -> `"data_labels": {"show_value": true, "number_format": "0.0"}` (use `"show_value": true`, NEVER `"visible": true`!).\n'
+        '    - Only include `"title"`, `"subtitle"`, or `"axis_titles"` in metadata if that exact string appears verbatim inside the `<g>`; put decorative slide titles/callouts OUTSIDE the `<g data-pptx-replace-with="chart">` (or list extra inside-`<g>` notes verbatim under `"caption"`/`"source"`/`"notes"`).\n'
+    )
+    body = ""
+    if raw.strip():
+        idx = raw.find("### Table schema")
+        section = raw[idx:].strip() if idx != -1 else raw.strip()
+        paras = [para.strip() for para in section.split("\n\n") if para.strip()]
+        chosen: list[str] = []
+        budget = 5000 - len(header)
+        used = 0
+        for para in paras:
+            add = len(para) + (2 if chosen else 1)
+            if used + add > budget:
+                break
+            chosen.append(para)
+            used += add
+        body = "\n\n".join(chosen) if chosen else section[: max(0, budget)].rstrip()
+    content = f"{header}\n{body}".strip() if body else header.strip()
+    return f"<native_data_interface>\n{content}\n</native_data_interface>\n\n"
+
+
 def build_slide_messages(
     project_path: str | Path,
     slide_number: int,
@@ -468,24 +532,43 @@ def build_slide_messages(
         brief_text = f"(No '#### Slide {slide_number:02d}' block found in design_spec.md §IX — derive this page from the design spec and the instructions below.)"
 
     layout_ref = _clean_ref(lock_info["page_layouts"].get(page_key, "")) if lock_info.get("page_layouts") else ""
+    viz_ref = _clean_ref(lock_info["page_visualizations"].get(page_key, "")) if lock_info.get("page_visualizations") else ""
     chart_ref = _clean_ref(lock_info["page_charts"].get(page_key, "")) if lock_info.get("page_charts") else ""
     rhythm = _clean_ref(lock_info["page_rhythm"].get(page_key, "")) if lock_info.get("page_rhythm") else ""
+    primary_lang = lock_info.get("primary_language", "")
 
     layout_svg = ""
     if layout_ref:
         base = layout_ref[:-4] if layout_ref.lower().endswith(".svg") else layout_ref
         layout_svg = _template_svg(project, f"{Path(base).name}.svg")
-    chart_svg = ""
-    if chart_ref:
+    viz_svg = ""
+    viz_label = ""
+    if viz_ref:
+        vbase = viz_ref[:-4] if viz_ref.lower().endswith(".svg") else viz_ref
+        if vbase.startswith("chart/"):
+            viz_label = f"{vbase}.svg"
+            viz_svg = _template_svg(project, f"charts/{vbase[len('chart/'):]}.svg")
+        elif vbase.startswith("table/"):
+            viz_label = f"{vbase}.svg"
+            viz_svg = _template_svg(project, f"tables/{vbase[len('table/'):]}.svg")
+        else:
+            viz_label = f"{vbase}.svg"
+            viz_svg = _template_svg(project, f"{vbase}.svg")
+    elif chart_ref:
         base = chart_ref[:-4] if chart_ref.lower().endswith(".svg") else chart_ref
-        chart_svg = _template_svg(project, f"charts/{Path(base).name}.svg")
+        viz_label = f"{chart_ref}.svg"
+        viz_svg = _template_svg(project, f"charts/{Path(base).name}.svg")
 
     this_page = [f"<this_page>", f"slide_number: {slide_number}", f"filename: {fname}", f"page_key: {page_key}"]
+    if primary_lang:
+        this_page.append(f"lang: {primary_lang}")
     if rhythm:
         this_page.append(f"page_rhythm: {rhythm}")
     if layout_ref:
         this_page.append(f"page_layout_template: {layout_ref}")
-    if chart_ref:
+    if viz_ref:
+        this_page.append(f"page_visualization_template: {viz_ref}")
+    elif chart_ref:
         this_page.append(f"page_chart_template: {chart_ref}")
     this_page.append(f"with_notes: {'true' if with_notes else 'false'}")
     this_page.append("\n## Page brief (design_spec.md §IX)\n" + brief_text)
@@ -494,8 +577,8 @@ def build_slide_messages(
         this_page.append("\n## Adjacent pages\n" + adj)
     if layout_svg:
         this_page.append(f"\n## Layout template ({layout_ref}.svg)\n```svg\n{layout_svg}\n```")
-    if chart_svg:
-        this_page.append(f"\n## Chart template ({chart_ref}.svg)\n```svg\n{chart_svg}\n```")
+    if viz_svg:
+        this_page.append(f"\n## Visualization template ({viz_label})\n```svg\n{viz_svg}\n```")
     if extra_instructions:
         this_page.append("\n## Extra instructions for this slide\n" + extra_instructions[:2000])
     this_page.append("</this_page>")
@@ -508,10 +591,16 @@ def build_slide_messages(
         except Exception:
             confirm_text = ""
 
+    calibration_raw = _read(project / "validation" / "text_calibration.json")
+    calibration_text = ""
+    if calibration_raw.strip():
+        calibration_text = f"<text_calibration>\n{calibration_raw[:8000]}\n</text_calibration>\n\n"
+
     anchors_all = style_anchors(project, fname, max_n=1, cap=3500)
     compact = compact_prompt_enabled()
     total_pages = max(outline) if outline else slide_number
     chrome = chrome_contract(slide_number, total_pages, lock_info, brief_text, bool(layout_svg))
+    native_interface_text = _native_data_interface_block() if _NATIVE_READY_YES_RE.search(brief_text or "") else ""
 
     def _assemble(level: int) -> list[dict[str, str]]:
         spec = _trim_design_spec(design_spec, drop_tail=level >= 1 or compact, drop_outline=compact and bool(brief))
@@ -525,7 +614,7 @@ def build_slide_messages(
             f"<spec_lock.md>\n{lock_raw}\n</spec_lock.md>\n\n"
             f"<design_spec.md>\n{spec}\n</design_spec.md>\n\n"
             f"<image_facts>\n{image_facts(project, lock_info)}\n</image_facts>\n\n"
-            f"{confirm_text}{chrome}{anchor_text}{this_page_text}\n\n"
+            f"{calibration_text}{confirm_text}{chrome}{native_interface_text}{anchor_text}{this_page_text}\n\n"
             f"Generate slide {slide_number} now. Reply with the <svg> element"
             + (" followed by <notes>." if with_notes else " only.")
         )
@@ -558,17 +647,249 @@ def extract_svg_notes(text: str) -> tuple[str | None, str | None]:
     return svg, notes
 
 
-def _run_quality_check(svg_path: Path) -> dict[str, Any]:
+def _stamp_native_fallbacks(svg_path: Path) -> tuple[bool, str]:
+    """Validate native markers and stamp data-pptx-fallback-sha256 in place when needed."""
+    text = _read(svg_path)
+    if "data-pptx-replace-with=" not in text:
+        return True, ""
+    stamper = SKILL_DIR / "scripts" / "stamp_native_fallbacks.py"
+    if not stamper.is_file():
+        return True, ""
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(stamper), str(svg_path), "--write"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except Exception as exc:
+        return False, f"stamp_native_fallbacks failed: {exc}"
+    return proc.returncode == 0, (proc.stderr or proc.stdout or "").strip()
+
+
+def _run_quality_check(svg_path: Path, expected_viewbox: str | None = None) -> dict[str, Any]:
     try:
         scripts = str(SKILL_DIR / "scripts")
         if scripts not in sys.path:
             sys.path.insert(0, scripts)
         from svg_quality_checker import SVGQualityChecker  # type: ignore
 
-        res = SVGQualityChecker().check_file(str(svg_path))
-        return {"errors": list(res.get("errors", [])), "warnings": list(res.get("warnings", [])), "checked": True}
+        kwargs: dict[str, Any] = {}
+        if expected_viewbox:
+            kwargs["expected_viewbox"] = expected_viewbox
+        res = SVGQualityChecker(canonical_authoring=True).check_file(str(svg_path), **kwargs)
+        errors = list(res.get("errors", []))
+        warnings: list[str] = []
+        for w in res.get("warnings", []):
+            if _NATIVE_EXPORT_BLOCKER in str(w):
+                errors.append(w)
+            else:
+                warnings.append(w)
+        return {"errors": errors, "warnings": warnings, "checked": True}
     except Exception as exc:  # checker unavailable → don't block the pipeline
         return {"errors": [], "warnings": [f"quality checker unavailable: {exc}"[:160]], "checked": False}
+
+
+_IMAGE_STATUS_BY_ACQUIRE = {
+    "ai": "Generated",
+    "slice": "Generated",
+    "web": "Sourced",
+    "user": "Existing",
+}
+
+
+def _sync_design_spec_image_statuses(project: Path) -> int:
+    """Update stale Pending rows in design_spec.md §VIII when the image exists on disk or in image_prompts.json."""
+    spec_path = project / "design_spec.md"
+    spec_text = _read(spec_path)
+    if not spec_text:
+        return 0
+    sec_m = re.search(
+        r"^##\s+VIII\.\s+Image Resource List\b.*?(?=^##\s+|\Z)",
+        spec_text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if not sec_m:
+        return 0
+
+    img_dir = project / "images"
+    existing_files: set[str] = set()
+    if img_dir.is_dir():
+        existing_files = {p.name for p in img_dir.iterdir() if p.is_file() and not p.name.startswith(".")}
+
+    manifest_generated: set[str] = set()
+    manifest_raw = _read(img_dir / "image_prompts.json")
+    if manifest_raw.strip():
+        try:
+            manifest = json.loads(manifest_raw)
+            items = manifest.get("items") if isinstance(manifest, dict) else None
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if str(item.get("status") or "").strip().lower() == "generated":
+                        fn = str(item.get("filename") or "").strip()
+                        if fn:
+                            manifest_generated.add(Path(fn).name)
+        except Exception:
+            pass
+
+    section = sec_m.group(0)
+    lines = section.splitlines(keepends=True)
+    header: list[str] | None = None
+    fn_idx = acq_idx = status_idx = -1
+    in_table = False
+    seen_data_row = False
+    updated = 0
+    new_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            if in_table and seen_data_row:
+                in_table = False
+            new_lines.append(line)
+            continue
+
+        eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        core = line[: len(line) - len(eol)]
+        l_lead = core[: len(core) - len(core.lstrip())]
+        body = core.strip()
+        has_trailing_pipe = body.endswith("|")
+        inner = body[1:-1] if has_trailing_pipe else body[1:]
+        raw_cells = inner.split("|")
+        clean_cells = [c.strip().strip("`") for c in raw_cells]
+
+        if header is None:
+            lowered = [c.lower() for c in clean_cells]
+            if "filename" in lowered and "status" in lowered:
+                header = lowered
+                fn_idx = lowered.index("filename")
+                status_idx = lowered.index("status")
+                acq_idx = lowered.index("acquire via") if "acquire via" in lowered else -1
+                in_table = True
+            new_lines.append(line)
+            continue
+
+        if not in_table or all(c.replace("-", "").replace(":", "").strip() == "" for c in clean_cells):
+            new_lines.append(line)
+            continue
+
+        seen_data_row = True
+        if fn_idx < len(clean_cells) and status_idx < len(clean_cells):
+            cur_status = clean_cells[status_idx].strip().lower()
+            raw_fn = clean_cells[fn_idx].strip()
+            basename = Path(raw_fn).name if raw_fn else ""
+            if cur_status == "pending" and basename and (basename in existing_files or basename in manifest_generated):
+                acquire = clean_cells[acq_idx].strip().lower() if 0 <= acq_idx < len(clean_cells) else "ai"
+                new_status = _IMAGE_STATUS_BY_ACQUIRE.get(acquire, "Generated")
+                raw_cells[status_idx] = f" {new_status} "
+                rebuilt = f"{l_lead}|" + "|".join(raw_cells) + ("|" if has_trailing_pipe else "") + eol
+                new_lines.append(rebuilt)
+                updated += 1
+                continue
+
+        new_lines.append(line)
+
+    if updated > 0:
+        new_spec = spec_text[: sec_m.start()] + "".join(new_lines) + spec_text[sec_m.end() :]
+        _atomic_write(spec_path, new_spec)
+    return updated
+
+
+def _extract_blocking_issues(report_path: Path, limit: int = 10) -> list[str]:
+    if not report_path.is_file():
+        return []
+    try:
+        data = json.loads(_read(report_path))
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def _add(summary: str) -> None:
+            s = summary.strip()
+            if not s or len(out) >= limit:
+                return
+            entry = s[:220] if _NATIVE_EXPORT_BLOCKER in s else s[:140]
+            if entry not in seen:
+                seen.add(entry)
+                out.append(entry)
+
+        issues = data.get("categories", {}).get("blocking", {}).get("issues", [])
+        if isinstance(issues, list):
+            for item in issues:
+                if len(out) >= limit:
+                    break
+                if isinstance(item, dict):
+                    prefix = item.get("file") or item.get("scope") or ""
+                    msg = str(item.get("message") or "").strip()
+                    summary = f"[{prefix}] {msg}" if prefix else msg
+                else:
+                    summary = str(item).strip()
+                _add(summary)
+
+        introduced = data.get("categories", {}).get("introduced", {}).get("issues", [])
+        if isinstance(introduced, list):
+            for item in introduced:
+                if len(out) >= limit:
+                    break
+                if isinstance(item, dict):
+                    prefix = item.get("file") or item.get("scope") or ""
+                    msg = str(item.get("message") or "").strip()
+                    if _NATIVE_EXPORT_BLOCKER not in msg:
+                        continue
+                    summary = f"[{prefix}] {msg}" if prefix else msg
+                else:
+                    msg = str(item).strip()
+                    if _NATIVE_EXPORT_BLOCKER not in msg:
+                        continue
+                    summary = msg
+                _add(summary)
+
+        files = data.get("files", [])
+        if isinstance(files, list):
+            for f in files:
+                if len(out) >= limit:
+                    break
+                if not isinstance(f, dict):
+                    continue
+                prefix = str(f.get("file") or "").strip()
+                warnings = f.get("warnings", [])
+                if not isinstance(warnings, list):
+                    continue
+                for w in warnings:
+                    if len(out) >= limit:
+                        break
+                    msg = str(w).strip()
+                    if _NATIVE_EXPORT_BLOCKER not in msg:
+                        continue
+                    summary = f"[{prefix}] {msg}" if prefix else msg
+                    _add(summary)
+
+        return out
+    except Exception:
+        return []
+
+
+def _write_final_quality_report(project: Path) -> tuple[bool, list[str]]:
+    """Sync §VIII image statuses, run svg_quality_checker.py --canonical-authoring --stage final --json, and return (ok, blocking_issues)."""
+    try:
+        _sync_design_spec_image_statuses(project)
+    except Exception:
+        pass
+    checker = SKILL_DIR / "scripts" / "svg_quality_checker.py"
+    if not checker.is_file():
+        return False, []
+    proc = subprocess.run(
+        [sys.executable, str(checker), str(project), "--canonical-authoring", "--stage", "final", "--json"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    report = project / "validation" / "svg_quality_report.json"
+    blocking = _extract_blocking_issues(report, limit=10)
+    return proc.returncode == 0 and report.is_file(), blocking
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -717,37 +1038,64 @@ async def _generate_one(args: dict[str, Any], *, job_id: str, store: Any, ctx: A
         return {"status": "cancelled", "slide_number": n}, None
 
     await asyncio.to_thread(_atomic_write, svg_path, svg)
+    stamp_ok, stamp_msg = await asyncio.to_thread(_stamp_native_fallbacks, svg_path)
+    stamped_text = await asyncio.to_thread(_read, svg_path)
+    if stamped_text and stamped_text != svg:
+        svg = stamped_text
     store.set_project_path(job_id, str(project))
-    qc = await asyncio.to_thread(_run_quality_check, svg_path)
+    _, lock_info = read_spec_lock(project)
+    exp_vb = lock_info.get("viewBox") or None
+    qc = await asyncio.to_thread(_run_quality_check, svg_path, exp_vb)
+    if not stamp_ok and stamp_msg:
+        qc["errors"].insert(0, f"Native fallback stamp failed: {stamp_msg}")
     corrected = False
 
-    if qc["errors"] and not store.is_cancelled(job_id):
-        await store.append_log(job_id, f"[{label}] {len(qc['errors'])} quality error(s); running one self-correction pass\n")
+    for pass_idx in range(2):
+        if not qc["errors"] or store.is_cancelled(job_id):
+            break
+        has_native_blocker = any(_NATIVE_EXPORT_BLOCKER in str(e) for e in qc["errors"])
+        if pass_idx > 0 and not has_native_blocker:
+            break
+        await store.append_log(
+            job_id,
+            f"[{label}] {len(qc['errors'])} quality error(s); running self-correction pass {pass_idx + 1}\n",
+        )
+        fix_prompt = (
+            "The SVG failed the quality check. Fix ONLY these errors and return the full corrected <svg>...</svg> (no notes, no commentary):\n"
+            + "\n".join(f"- {e}" for e in qc["errors"][:20])
+        )
+        if has_native_blocker:
+            fix_prompt += "\n\n" + _NATIVE_FIX_REMINDER
         fix_msgs = messages + [
             {"role": "assistant", "content": svg},
-            {
-                "role": "user",
-                "content": "The SVG failed the quality check. Fix ONLY these errors and return the full corrected <svg>...</svg> (no notes, no commentary):\n"
-                + "\n".join(f"- {e}" for e in qc["errors"][:20]),
-            },
+            {"role": "user", "content": fix_prompt},
         ]
         try:
             fixed_text, _ = await _llm(ctx, fix_msgs, job_id=job_id, store=store, label=label)
             fixed_svg, _n = extract_svg_notes(fixed_text)
-            if fixed_svg:
-                backup = svg
-                await asyncio.to_thread(_atomic_write, svg_path, fixed_svg)
-                qc2 = await asyncio.to_thread(_run_quality_check, svg_path)
-                corrected = True
-                if len(qc2["errors"]) <= len(qc["errors"]):
-                    qc = qc2
-                    svg = fixed_svg
-                else:
-                    await asyncio.to_thread(_atomic_write, svg_path, backup)
+            if not fixed_svg:
+                break
+            backup = svg
+            await asyncio.to_thread(_atomic_write, svg_path, fixed_svg)
+            stamp_ok2, stamp_msg2 = await asyncio.to_thread(_stamp_native_fallbacks, svg_path)
+            stamped_fixed = await asyncio.to_thread(_read, svg_path)
+            if stamped_fixed and stamped_fixed != fixed_svg:
+                fixed_svg = stamped_fixed
+            qc2 = await asyncio.to_thread(_run_quality_check, svg_path, exp_vb)
+            if not stamp_ok2 and stamp_msg2:
+                qc2["errors"].insert(0, f"Native fallback stamp failed: {stamp_msg2}")
+            corrected = True
+            if len(qc2["errors"]) <= len(qc["errors"]):
+                qc = qc2
+                svg = fixed_svg
+            else:
+                await asyncio.to_thread(_atomic_write, svg_path, backup)
+                break
         except LLMCancelled:
             return {"status": "cancelled", "slide_number": n}, None
         except Exception as exc:
             await store.append_log(job_id, f"[{label}] self-correction failed: {str(exc)[:160]}\n")
+            break
 
     wrote_notes = False
     if with_notes and notes:
@@ -790,6 +1138,14 @@ async def generate_slide_svg(args: dict[str, Any], *, job_id: str, store: Any, c
                 status["notes_total"] = bool(total)
             except Exception:
                 pass
+            if (project / "validation" / "svg_quality_report.json").is_file():
+                try:
+                    report_ok, blocking = await asyncio.to_thread(_write_final_quality_report, project)
+                    status["quality_report_written"] = bool(report_ok)
+                    if blocking:
+                        status["quality_blocking_errors"] = blocking[:5]
+                except Exception:
+                    status["quality_report_written"] = False
     return status
 
 
@@ -948,20 +1304,33 @@ async def generate_slides_batch(args: dict[str, Any], *, job_id: str, store: Any
 
     generated.sort(key=lambda g: g["slide"])
     failed.sort(key=lambda g: g["slide"])
+    err_total = sum(g["errors"] for g in generated)
+    quality_report_written = False
+    blocking_issues: list[str] = []
+    if not cancelled and (generated or skipped):
+        try:
+            quality_report_written, blocking_issues = await asyncio.to_thread(_write_final_quality_report, project)
+        except Exception:
+            quality_report_written = False
+            blocking_issues = []
     if cancelled and not generated and not failed:
         overall = "cancelled"
     elif failed or cancelled:
         overall = "partial" if generated else ("cancelled" if cancelled else "failed")
     else:
         overall = "ok"
-    return {
+    result: dict[str, Any] = {
         "status": overall,
         "generated": generated,
         "failed": failed,
         "skipped": skipped,
         "quality_totals": {
-            "errors": sum(g["errors"] for g in generated),
+            "errors": err_total,
             "warnings": sum(g["warnings"] for g in generated),
         },
         "notes_total": bool(notes_total),
+        "quality_report_written": bool(quality_report_written),
     }
+    if blocking_issues:
+        result["quality_blocking_errors"] = blocking_issues[:8]
+    return result

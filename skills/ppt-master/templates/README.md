@@ -1,67 +1,58 @@
 # Template Resources
 
-## Design Specification & Outline Reference
+## Reusable template kinds
 
-`design_spec_reference.md` is an all-in-one reference template for defining:
-1.  **Visual Specifications**: Canvas dimensions, color scheme, typography, layout principles
-2.  **Content Outline**: Slide-by-slide page structure planning
-3.  **Technical Constraints**: Hard requirements for SVG generation and PPT compatibility
+Brand, Style, Layout, and Deck are independent kinds, not stages of one inheritance hierarchy — each owns a different segment.
 
-[View Design Spec Reference](./design_spec_reference.md)
+| Kind | Owns | Does not own | Built-in index |
+|---|---|---|---|
+| [`brands/`](./brands/) | Identity: color, typography, logo, voice, icon style | Page structure or SVG roster | [`brands_index.json`](./brands/brands_index.json) |
+| [`styles/`](./styles/) | Direction/method: communication method, visual language, composition rhythm, information-expression defaults | Official identity, current-project application, structure, or roster | [`styles_index.json`](./styles/styles_index.json) |
+| [`layouts/`](./layouts/) | Brand-neutral structure: canvas, Master/Layout graph, page types, slots, SVG roster | Identity or a recurring application | [`layouts_index.json`](./layouts/layouts_index.json) |
+| [`decks/`](./decks/) | A recurring presentation family: application context + integrated identity + structure | — | [`decks_index.json`](./decks/decks_index.json) |
 
-## Page Layout Templates
+PowerPoint package objects are compilation targets, not kinds: Theme values and identity assets project from resolved identity rules (Brand, Deck, or the current project); Layout rules project into Master/Layout/Placeholder topology, semantic text roles, and spatial behavior; Deck combines both with descriptive application context and actual prototypes; Style guides method and expression without creating a package object or overriding resolved identity. Downstream planning decides which prototypes and content to use and records the exporter values, so one compiled Master may hold both structural geometry and brand visuals under separately owned rules.
 
-The `layouts/` directory contains pre-built page layout templates organized by design style:
+New workspaces enter [`Create Template`](../workflows/create-template.md), which dispatches exactly one child ([`Create Brand`](../workflows/create-template/create-brand.md), [`Create Style`](../workflows/create-template/create-style.md), [`Create Layout`](../workflows/create-template/create-layout.md), [`Create Deck`](../workflows/create-template/create-deck.md)). Selection and installation follow [`routing.md`](../workflows/routing.md) §7 and [`apply-template-workspace`](../workflows/stages/apply-template-workspace.md).
 
-- **General**: Versatile modern style, clean and flexible
-- **Consultant**: Consulting style, professional and structured
-- **Consultant Top**: Top-tier consulting style (MBB-level)
-- **Academic Defense**: Academic defense style, research-oriented
+Official workspaces live in `templates/<kind_dir>/<id>/` with tracked indexes above. Create Template defaults to Git-ignored `templates/local/<kind_dir>/<id>/` and its local `<kind_dir>_index.json`. Only built-in maintenance uses `--builtin`; see [`template-tools.md`](../scripts/docs/template-tools.md#register_templatepy).
 
-- **Human browsing**: [layouts/README.md](./layouts/README.md)
-- **Slim lookup (discovery only)**: [layouts/layouts_index.json](./layouts/layouts_index.json) — used to answer "what templates exist?". Step 3 triggers on an explicit directory path supplied by the user, not on names from this index.
+## Orthogonal contracts
 
-## Brand Identity Presets
+| Axis | Values | Meaning |
+|---|---|---|
+| Template kind | `brand` / `style` / `layout` / `deck` | Which reusable contract the package owns |
+| Selection source | `library` / `explicit` | Discovery provenance only (index-derived root vs exact unregistered root); no semantic effect |
+| Internal creation strategy | `standard` / `fidelity` / `mirror` | AI-derived Create Layout/Deck implementation (author a compact or broad roster, or materialize validated source facts); persisted for tools, never a user choice |
+| Internal application plan | `template_reuse_scope` plus optional `template_adherence` | Strategist-derived literal, structural, or style-only use and strict/adaptive exporter behavior |
+| PPTX structure | `flat` / `structured` | Plans using template structure compile declared Masters and Layouts; Style-only, style-scope, brand-only, and free design stay Slide-local; a Style beside Layout/Deck never changes the structure plan |
 
-The `brands/` directory holds brand-only templates: identity bundles (color / typography / logo / voice / icon style) without an SVG page roster. Brands follow the **same explicit-path trigger rule as layout templates** — at SKILL.md Step 3 the user supplies the brand directory path to apply it; bare brand names never trigger. Both layout and brand inputs land in the same project directory (`<project_path>/templates/`). When supplied together, Step 3 fuses them into a single `design_spec.md` (brand wins on identity tokens, layout wins on page structure) — see `SKILL.md` Step 3 for the precedence table.
+Never use these axes as synonyms or expose them as a mode matrix; a mirror-created deck is an ordinary reusable `deck` and forces no future page count or order.
 
-A brand is structurally a layout template minus its page roster. Use a brand when the user wants identity locking with free page layout; use a layout template when fixed page structures are also required.
+## Workspace contract
 
-- **Human browsing**: [brands/README.md](./brands/README.md)
-- **Discovery index (no trigger)**: [brands/brands_index.json](./brands/brands_index.json) — answers "what brands exist?"; Step 3 still requires an explicit directory path from the user
-- **Creation workflow**: [`../workflows/create-brand.md`](../workflows/create-brand.md)
+```text
+<template_workspace>/
+├── templates/     # the Design Spec (naming below); optional Layout/Deck SVGs and native_payloads.json.gz
+├── images/        # optional bitmaps; SVG href ../images/<name>
+├── icons/imported/   # optional imported vectors, one canonical copy; data-icon="imported/<name>"
+└── exports/       # optional review evidence; never a template input
+```
+
+**Hard rule — the container disambiguates, the filename carries the rest**: a library root keeps `templates/design_spec.md` (its `<kind_dir>/<template_id>/` names kind and id); a project root shares one flat `templates/` and keeps one `design_spec.<kind>.<id>.md` per kind, with filename kind/id equal to frontmatter `kind` / `<kind>_id`; the shapes never mix. One `templates/` holds one active roster — Layout when present, otherwise Deck — while both specs may coexist because Layout overrides only Deck structure. Either shape is a workspace root, and selecting it takes every kind it exposes. Empty optional directories are omitted; Style contributes only its spec; every kind ignores `exports/`.
+
+## Design specification references
+
+[`design_spec_reference.md`](./design_spec_reference.md) and [`spec_lock_reference.md`](./spec_lock_reference.md) own project-level authoring; their schemas own validation; `scaffolds/` files are optional CLI conveniences. Template specs are deliberately smaller — portable metadata plus only the rules the package owns; general SVG rules live in [`shared-standards-core.md`](../references/shared-standards-core.md).
 
 ## Visualization Templates
 
-The `charts/` directory contains 57 standardized visualization templates. For backward compatibility, the directory name remains `charts/`, but its scope includes charts, infographics, process diagrams, relationship diagrams, strategic frameworks, and system architecture diagrams:
-
-- KPI Cards
-- Bar Chart / Stacked Bar Chart
-- Line Chart / Dual-Axis Line Chart
-- Donut Chart
-- Radar Chart
-- Funnel Chart
-- Matrix (2x2)
-- Timeline
-- Gantt Chart
-- Process Flow
-- Org Chart
-- Layered Architecture / Module Composition / Hub with Described Spokes / Pipeline with Stages / Client-Server Flow
-
-- **Library index (single source of truth)**: [charts/charts_index.json](./charts/charts_index.json)
-- **Directory overview**: [charts/README.md](./charts/README.md)
+Page-local Shape-first catalog families, not kinds: Chart — value-driven geometry (33), planning map [`chart-vocabulary.md`](./charts/chart-vocabulary.md), index [`charts_index.json`](./charts/charts_index.json); Table — row × column fact grid (6), [`table-vocabulary.md`](./tables/table-vocabulary.md), [`tables_index.json`](./tables/tables_index.json). [`VISUALIZATION_TEMPLATE_AUTHORING.md`](./VISUALIZATION_TEMPLATE_AUTHORING.md) is the maintainer authoring contract. Qualitative Structure is a Slide-local Executor method, not a catalog; only Layout and Deck own reusable Master/Layout, page types, slots, and placeholders.
 
 ## Icon Library
 
-The `icons/` directory contains 11,600+ vector icons across five libraries:
+[`icons/`](./icons/) holds 12,027 vectors across five libraries (`chunk-filled` 641, `tabler-filled` 1,055, `tabler-outline` 5,138, `phosphor-duotone` 1,518, `simple-icons` 3,675 brand logos); usage and style rules in [icons/README.md](./icons/README.md), licenses in [icons/THIRD_PARTY_NOTICES.md](./icons/THIRD_PARTY_NOTICES.md).
 
-| Library | Style | Count |
-|---------|-------|-------|
-| `chunk-filled` | fill / straight-line geometry | 640 |
-| `tabler-filled` | fill / bezier-curve forms | 1000+ |
-| `tabler-outline` | stroke / line | 5000+ |
-| `phosphor-duotone` | duotone / single color + 0.2 opacity backplate | 1200+ |
-| `simple-icons` | brand logos (company / product marks) | 3400+ |
+## Sound Library
 
-- **Usage & style rules**: [icons/README.md](./icons/README.md)
-- **Search icons**: `ls skills/ppt-master/templates/icons/<library>/ | grep <keyword>`
+[`sounds/`](./sounds/) is selected only through the post-motion pass in [`animations.md`](../references/animations.md) §2.2 ([usage](./sounds/README.md)); it is never a template or planning resource.

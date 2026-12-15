@@ -5,7 +5,7 @@ Alibaba Cloud Qwen image generation backend.
 Configuration keys:
   QWEN_API_KEY / DASHSCOPE_API_KEY   (required)
   QWEN_BASE_URL                      (optional)
-  QWEN_MODEL                         (optional)
+  QWEN_MODEL                         (optional; qwen-image-2.0-pro only)
 """
 
 import sys
@@ -24,6 +24,7 @@ if __name__ == "__main__":
     print("Use via: python3 skills/ppt-master/scripts/image_gen.py \"prompt\" --backend qwen")
     raise SystemExit(0 if any(arg in {"-h", "--help", "help"} for arg in sys.argv[1:]) else 1)
 
+import math
 import os
 import time
 
@@ -33,8 +34,13 @@ from image_backends.backend_common import (
     MAX_RETRIES,
     download_image,
     http_error,
+    is_permanent_error,
     is_rate_limit_error,
+    TIER_PIXELS,
+    fit_size,
+    match_aspect_ratio,
     normalize_image_size,
+    note_aspect_ratio,
     require_api_key,
     resolve_output_path,
     retry_delay,
@@ -43,6 +49,7 @@ from image_backends.backend_common import (
 
 DEFAULT_ENDPOINT = "https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
 DEFAULT_MODEL = "qwen-image-2.0-pro"
+SUPPORTED_MODELS = {DEFAULT_MODEL}
 
 ASPECT_RATIO_SIZE_MAP = {
     "512px": {
@@ -71,20 +78,8 @@ ASPECT_RATIO_SIZE_MAP = {
     },
     "2K": {
         "1:1": "2048*2048",
-        "2:3": "1536*2048",
-        "3:2": "2048*1536",
-        "3:4": "1728*2368",
-        "4:3": "2368*1728",
-        "4:5": "1792*2240",
-        "5:4": "2240*1792",
-        "9:16": "1536*2688",
-        "16:9": "2688*1536",
-        "21:9": "2688*1152",
-    },
-    "4K": {
-        "1:1": "2048*2048",
-        "2:3": "1536*2048",
-        "3:2": "2048*1536",
+        "2:3": "1664*2496",
+        "3:2": "2496*1664",
         "3:4": "1728*2368",
         "4:3": "2368*1728",
         "4:5": "1792*2240",
@@ -96,25 +91,51 @@ ASPECT_RATIO_SIZE_MAP = {
 }
 
 
+def _validate_model(model: str) -> str:
+    """Limit the backend to the model contract implemented below."""
+    resolved = model.strip()
+    if resolved not in SUPPORTED_MODELS:
+        raise ValueError(
+            f"Unsupported Qwen model '{model}'. Supported: {sorted(SUPPORTED_MODELS)}"
+        )
+    return resolved
+
+
 def _resolve_url(base_url: str) -> str:
     """Resolve the Qwen generation endpoint."""
     base = base_url.rstrip("/")
     if base.endswith("/generation"):
         return base
+    if base.endswith("/api/v1"):
+        return base + "/services/aigc/multimodal-generation/generation"
     return base + "/api/v1/services/aigc/multimodal-generation/generation"
 
 
 def _resolve_size(aspect_ratio: str, image_size: str) -> str:
     """Resolve the target resolution for a ratio and logical size preset."""
     normalized = normalize_image_size(image_size)
-    size = (ASPECT_RATIO_SIZE_MAP.get(normalized) or {}).get(aspect_ratio)
-    if not size:
-        supported = sorted(ASPECT_RATIO_SIZE_MAP["1K"])
+    sizes = ASPECT_RATIO_SIZE_MAP.get(normalized)
+    if sizes is None and normalized not in TIER_PIXELS:
+        supported_sizes = ", ".join(ASPECT_RATIO_SIZE_MAP)
         raise ValueError(
-            f"Unsupported aspect ratio '{aspect_ratio}' for Qwen backend. "
-            f"Supported: {supported}"
+            f"Unsupported image size '{image_size}' for Qwen backend. "
+            f"qwen-image-2.0-pro supports these logical sizes: {supported_sizes}."
         )
-    return size
+    listed = match_aspect_ratio(aspect_ratio, sizes or {})
+    if listed:
+        return sizes[listed]
+    # Any other ratio or tier is fitted to the model's size rules.
+    budget = math.prod(map(int, sizes["1:1"].split("*"))) if sizes else TIER_PIXELS[normalized]
+    width, height = fit_size(
+        aspect_ratio,
+        pixels=budget,
+        step=32,
+        max_edge=2688,
+        min_pixels=512 * 512,
+        max_pixels=2048 * 2048,
+        max_ratio=7 / 3,
+    )
+    return f"{width}*{height}"
 
 
 def _generate_image(api_key: str, prompt: str,
@@ -122,7 +143,9 @@ def _generate_image(api_key: str, prompt: str,
                     output_dir: str = None, filename: str = None,
                     model: str = DEFAULT_MODEL, base_url: str = DEFAULT_ENDPOINT) -> str:
     """Generate one image with the Qwen backend."""
+    model = _validate_model(model)
     size = _resolve_size(aspect_ratio, image_size)
+    note_aspect_ratio(aspect_ratio, size.replace("*", ":"))
     url = _resolve_url(base_url)
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -176,13 +199,16 @@ def generate(prompt: str,
              output_dir: str = None, filename: str = None,
              model: str = None, max_retries: int = MAX_RETRIES) -> str:
     """Generate an image with retries using the Qwen backend."""
+    resolved_model = model or os.environ.get("QWEN_MODEL") or DEFAULT_MODEL
+    _validate_model(resolved_model)
+    normalized_size = normalize_image_size(image_size)
+    _resolve_size(aspect_ratio, normalized_size)
     api_key = require_api_key(
         "QWEN_API_KEY",
         "DASHSCOPE_API_KEY",
         message="No API key found. Set QWEN_API_KEY or DASHSCOPE_API_KEY in the current environment or a .env file.",
     )
     base_url = os.environ.get("QWEN_BASE_URL") or DEFAULT_ENDPOINT
-    resolved_model = model or os.environ.get("QWEN_MODEL") or DEFAULT_MODEL
 
     last_error = None
     for attempt in range(max_retries + 1):
@@ -191,7 +217,7 @@ def generate(prompt: str,
                 api_key=api_key,
                 prompt=prompt,
                 aspect_ratio=aspect_ratio,
-                image_size=image_size,
+                image_size=normalized_size,
                 output_dir=output_dir,
                 filename=filename,
                 model=resolved_model,
@@ -199,12 +225,14 @@ def generate(prompt: str,
             )
         except Exception as exc:
             last_error = exc
+            if is_permanent_error(exc):
+                raise
             if attempt >= max_retries:
                 break
             limited = is_rate_limit_error(exc)
-            delay = retry_delay(attempt, rate_limited=limited)
+            delay = retry_delay(attempt, rate_limited=limited, exc=last_error)
             label = "Rate limit hit" if limited else f"Error: {exc}"
             print(f"\n  [WARN] {label}. Retrying in {delay}s...")
             time.sleep(delay)
 
-    raise RuntimeError(f"Failed after {max_retries + 1} attempts. Last error: {last_error}")
+    raise RuntimeError(f"Failed after {max_retries + 1} attempts. Last error: {last_error}") from last_error

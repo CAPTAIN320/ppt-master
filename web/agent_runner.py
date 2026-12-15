@@ -99,8 +99,21 @@ def _is_reference_path(path: str) -> bool:
         return True
     base = Path(p).name
     return (
-        base in ("strategist.md", "executor-base.md", "shared-standards.md")
-        or ("references/" in p and base.startswith("image-"))
+        base in (
+            "strategist.md",
+            "plan-core.md",
+            "executor-base.md",
+            "shared-standards.md",
+            "shared-standards-core.md",
+            "semantic-svg.md",
+            "svg-effects.md",
+        )
+        or ("references/" in p and (
+            base.startswith("image-")
+            or base.startswith("strategist-")
+            or base.startswith("executor-")
+            or base.startswith("native-")
+        ))
         or "/modes/" in p
         or "/visual-styles/" in p
     )
@@ -336,6 +349,18 @@ def _slugify_topic(topic: str, max_len: int = 40) -> str:
     return s[:max_len].strip("_") or "deck"
 
 
+def _format_duration(seconds: float) -> str:
+    """Format an elapsed duration in seconds as a human-readable string."""
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {mins:02d}m {secs:02d}s"
+    if mins > 0:
+        return f"{mins}m {secs:02d}s"
+    return f"{secs}s"
+
+
 async def _run_cli(job_id: str, store: JobStore, *argv: str) -> tuple[int, str]:
     """Run ``python3 <argv...>`` from REPO_ROOT, log a short tail, return (rc, output)."""
     cmd = ["python3", *argv]
@@ -378,15 +403,25 @@ async def _preinit_project(
 
     # Brand template == SKILL.md Step 3 'brand' dispatch, done here (no agent turns)
     brand_applied = False
+    brand_spec_rel = "templates/design_spec.md"
     if theme in _BRAND_PATHS:
-        src = REPO_ROOT / _BRAND_PATHS[theme]
-        if src.is_dir():
-            shutil.copytree(src, project / "templates", dirs_exist_ok=True)
-            (project / "images").mkdir(exist_ok=True)
-            for f in list((project / "templates").rglob("*")):
-                if f.is_file() and f.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}:
-                    shutil.move(str(f), str(project / "images" / f.name))
-            brand_applied = (project / "templates" / "design_spec.md").is_file()
+        brand_rel = _BRAND_PATHS[theme].rstrip("/")
+        brand_src = REPO_ROOT / brand_rel
+        if brand_src.is_dir():
+            at = "skills/ppt-master/scripts/apply_template.py"
+            rc_at, _out_at = await _run_cli(job_id, store, at, str(project), "--root", brand_rel)
+            brand_id = brand_src.name
+            candidate_spec = project / "templates" / f"design_spec.brand.{brand_id}.md"
+            if rc_at == 0 and candidate_spec.is_file():
+                brand_applied = True
+                brand_spec_rel = f"templates/design_spec.brand.{brand_id}.md"
+            else:
+                shutil.copytree(brand_src, project / "templates", dirs_exist_ok=True)
+                (project / "images").mkdir(exist_ok=True)
+                for f in list((project / "templates").rglob("*")):
+                    if f.is_file() and f.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}:
+                        shutil.move(str(f), str(project / "images" / f.name))
+                brand_applied = (project / "templates" / "design_spec.md").is_file()
 
     # Uploads -> sources/ with --copy (NOT --move): _build_user_message still reads the
     # uploaded image bytes from uploaded_files[].path for the multimodal blocks.
@@ -394,7 +429,13 @@ async def _preinit_project(
         await _run_cli(job_id, store, pm, "import-sources", str(project), *[f["path"] for f in uploaded_files], "--copy")
     src_dir = project / "sources"
     sources = sorted(p.name for p in src_dir.iterdir() if p.is_file()) if src_dir.is_dir() else []
-    return {"path": str(project), "canvas": canvas_format, "brand": brand_applied, "sources": sources}
+    return {
+        "path": str(project),
+        "canvas": canvas_format,
+        "brand": brand_applied,
+        "brand_spec_rel": brand_spec_rel,
+        "sources": sources,
+    }
 
 
 def _project_block(project: dict) -> str:
@@ -403,30 +444,35 @@ def _project_block(project: dict) -> str:
     pp = project["path"]
     sources = project.get("sources") or []
     sources_s = ", ".join(sources) if sources else f"(empty - topic-only; write research notes to {pp}/sources/<slug>.md if useful)"
+    brand_spec_rel = project.get("brand_spec_rel", "templates/design_spec.md")
     brand_s = (
-        "applied: templates/design_spec.md (kind: brand) is the locked identity - read it ONCE at Step 4"
+        f"applied: {brand_spec_rel} (kind: brand) is the locked identity - read it ONCE at Step 4"
         if project.get("brand")
         else "none (free design)"
     )
     return (
-        "PROJECT ALREADY INITIALIZED — SKILL.md Step 2 (init/import) and Step 3 (template) are DONE.\n"
-        "Do NOT run project_manager.py, do NOT list_dir/read skills/ppt-master/templates/brands/*, do NOT copy brand files.\n"
+        "PROJECT ALREADY INITIALIZED — Step 2 (init/import) and Step 3 (template) are DONE.\n"
+        "Do NOT run project_manager.py init/import-sources, do NOT list_dir/read skills/ppt-master/templates/brands/*, do NOT copy brand files.\n"
         f"  project_path = {pp}\n"
         f"  canvas       = {canvas} (viewBox {viewbox})\n"
         f"  sources/     = {sources_s}\n"
         f"  brand        = {brand_s}\n"
         "Path rules: use absolute /app/... paths. (/projects/... is auto-mapped to /app/projects/... but never write outside <project_path>.)\n"
         "Command cheat-sheet (run_script, script path relative to /app, args as array):\n"
-        '  icons   : skills/ppt-master/scripts/icon_sync.py  [<project_path>, "tabler-outline/chart-bar", "tabler-outline/users", ...]  '
-        "# ONE batch call with ALL icons you want (guess Tabler names; 12-20 is fine). Unknown names are auto-resolved to the closest "
-        "existing icon and reported as 'resolved' - never list_dir the icon library, never re-run to hunt.\n"
-        "  images  : skills/ppt-master/scripts/analyze_images.py [<project_path>/images]   (only if images/ has files)\n"
-        '  gen img : skills/ppt-master/scripts/image_gen.py ["--manifest", "<project_path>/images/image_prompts.json"]   (only if confirmed image_usage includes ai)\n'
-        "  qc      : skills/ppt-master/scripts/svg_quality_checker.py [<project_path>]\n"
-        "  finalize: skills/ppt-master/scripts/finalize_svg.py [<project_path>]\n"
-        "Start now: ONE read_file(paths=[references/strategist.md, templates/design_spec_reference.md]) -> confirm_gate -> "
-        "write design_spec.md + spec_lock.md in the same turn -> ONE icon_sync batch -> (images) -> generate_slides_batch. "
-        "The STRATEGIST CATALOG below replaces spec_lock_reference.md and the 4 _index.md files - do NOT read them.\n\n"
+        "  source_to_md: skills/ppt-master/scripts/source_to_md.py [<file_or_url>]   (only if sources/ has raw binary files needing conversion)\n"
+        '  icon search : skills/ppt-master/scripts/icon_sync.py ["search", "<term>", "--library", "tabler-outline"]\n'
+        '  icons sync  : skills/ppt-master/scripts/icon_sync.py [<project_path>, "tabler-outline/chart-bar", "tabler-outline/users", ...]  '
+        "# ONE batch call with ALL icons you want (12-20 is fine). Unknown names are auto-resolved and reported - never list_dir templates/icons.\n"
+        "  validate    : skills/ppt-master/scripts/project_manager.py [\"validate\", <project_path>]   (run right after writing design_spec.md + spec_lock.md)\n"
+        "  images      : skills/ppt-master/scripts/analyze_images.py [<project_path>/images]   (only if images/ has files)\n"
+        '  gen img     : skills/ppt-master/scripts/image_gen.py ["--manifest", "<project_path>/images/image_prompts.json"]   (only if confirmed image_usage includes ai; after it finishes, update design_spec.md §VIII Status from Pending to Generated or the final quality gate fails)\n'
+        '  calibrate   : skills/ppt-master/scripts/text_measure.py ["calibrate", <project_path>, "--outline"]   (optional before generate_slides_batch)\n'
+        '  stamp       : skills/ppt-master/scripts/stamp_native_fallbacks.py ["<project_path>/svg_output", "--write"]   (auto-run by slide tools; re-run if editing native chart/table SVGs)\n'
+        '  qc          : skills/ppt-master/scripts/svg_quality_checker.py [<project_path>, "--canonical-authoring", "--stage", "final", "--json"]\n'
+        "  finalize    : skills/ppt-master/scripts/finalize_svg.py [<project_path>]\n"
+        "Start now: ONE read_file(paths=[references/strategist.md, references/plan-core.md, templates/design_spec_reference.md]) -> confirm_gate -> "
+        "write design_spec.md + spec_lock.md in the same turn -> project_manager.py validate -> ONE icon_sync batch -> (images) -> generate_slides_batch. "
+        "The STRATEGIST CATALOG below replaces spec_lock_reference.md and the _index.md files - do NOT read them.\n\n"
         + image_models_block()
         + "\n"
         + build_strategist_catalog()
@@ -451,6 +497,10 @@ def _build_user_message(
     slide_count_pref: str = "",
     image_usage_pref: str = "",
     project: dict | None = None,
+    editable_charts_tables: bool = False,
+    cutout_images: bool = False,
+    native_hyperlinks: bool = False,
+    icon_library_pref: str = "",
 ) -> str | list:
     """Build the initial user message for the agent."""
     parts = []
@@ -503,6 +553,63 @@ def _build_user_message(
             f"dict matches this preference exactly (map to the pipeline's image_usage ids: 'ai', 'provided', 'web', or 'none')."
         )
 
+    if editable_charts_tables:
+        parts.append(
+            "User enabled **Editable Native PowerPoint Charts & Tables**: "
+            "Strategist must design data charts and tables as `Native-ready=yes` in `design_spec.md`, "
+            "with matching `## page_visualizations` entries (e.g., `chart/<key>` or `table/<key>`) in `spec_lock.md`. "
+            "Naming consistency requirement: the `<key>` in `design_spec.md` §IX `Native-ready: <key>=yes` MUST match "
+            'the exact `<g id="<key>">` and `<metadata>` JSON `"name": "<key>"` (use consistent snake_case like '
+            "`grouped_bar_chart` or `comparison_matrix` across §VII, §IX, and `spec_lock.md`). "
+            'Executor must include `data-pptx-replace-with="chart"` on chart groups and `data-pptx-replace-with="table"` '
+            "on table groups so `--native-charts-and-tables` exports natively editable PowerPoint charts and tables."
+        )
+
+    if cutout_images:
+        parts.append(
+            "User enabled **Transparent Cutout / Isolated Illustrations**: "
+            "When AI images are used, Strategist and Image_Generator should prefer transparent-background isolated "
+            'illustrations/cutouts where visually appropriate, setting `"background": "transparent"` on those items '
+            "in `images/image_prompts.json` (supported by `gpt-image-2.5-sunburst` / `gpt-image-2.5-flare`). "
+            'Executor must embed cutout images in SVG with `preserveAspectRatio="xMidYMid meet"`.'
+        )
+
+    if native_hyperlinks:
+        parts.append(
+            "User enabled **Native PowerPoint Hyperlinks**: "
+            "Strategist must plan native PowerPoint hyperlinks — clickable same-deck slide jumps (`#slide-N`, e.g., from "
+            "agenda/TOC or section cards) and external source/citation URLs (`https://...`) where relevant — and explicitly "
+            "record every hyperlink target on each slide's `**Hyperlinks**` line in `design_spec.md` §IX (required by "
+            'v7.1.0 communication trace validation) so Executor emits valid `<a href="...">` links.'
+        )
+
+    if icon_library_pref:
+        if icon_library_pref == "none":
+            parts.append(
+                "User's icon library preference: **none** (no bundled icons). "
+                "Strategist must set `icons.library: none` and `icons.inventory: none` in `spec_lock.md`, skip `icon_sync.py`, "
+                "and reflect `none` in `confirm_gate` `recommendations.icons` (IMPORTANT: when auto-approve is active, "
+                "`recommendations` becomes the final confirmed value)."
+            )
+        elif icon_library_pref == "simple-icons":
+            parts.append(
+                "User's icon library preference: **simple-icons** (brand/tech marks). "
+                "Note that `spec_lock.md` requires `icons.library` to be one of `tabler-outline|tabler-filled|chunk-filled|phosphor-duotone|none`, "
+                "while `simple-icons/<brand>` marks belong in `icons.inventory` and are synced via `icon_sync.py`. "
+                "Strategist should prioritize `simple-icons/<brand>` marks for brand/tech concepts (using `none` or a clean "
+                "fallback library in `icons.library` if UI icons are also needed) and reflect this in `confirm_gate` "
+                "`recommendations.icons` (IMPORTANT: when auto-approve is active, `recommendations` becomes the final confirmed value)."
+            )
+        else:
+            _stroke_note = " (and set `icons.stroke_width: 1.5` or `2`)" if icon_library_pref == "tabler-outline" else ""
+            parts.append(
+                f"User's icon library preference: **{icon_library_pref}**. "
+                f"Strategist must set `icons.library: {icon_library_pref}`{_stroke_note} in `spec_lock.md`, "
+                f"use only `{icon_library_pref}` icons in `icon_sync.py` / `spec_lock.md`, and honor `{icon_library_pref}` "
+                f"in `confirm_gate` `recommendations.icons` (IMPORTANT: when auto-approve is active, `recommendations` "
+                f"becomes the final confirmed value)."
+            )
+
     joined_text = "\n\n".join(parts)
 
     image_files = [f for f in uploaded_files if f.get("type", "").startswith("image/")]
@@ -535,11 +642,16 @@ async def run_job(
     slide_count_pref: str = "",
     image_usage_pref: str = "",
     auto_confirm: bool = False,
+    editable_charts_tables: bool = False,
+    cutout_images: bool = False,
+    native_hyperlinks: bool = False,
+    icon_library_pref: str = "",
 ) -> None:
     """
     Main agent loop. Runs as an asyncio task.
     Drives the full PPT Master pipeline via OpenAI-compatible tool-calling.
     """
+    run_started_mono = time.monotonic()
     agent_api_key = os.environ.get("AGENT_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
     agent_base_url = os.environ.get("AGENT_BASE_URL") or os.environ.get("OPENAI_BASE_URL", "")
 
@@ -559,6 +671,14 @@ async def run_job(
     await store.append_log(job_id, f"[Agent] Canvas: {canvas_format}\n")
     await store.append_log(job_id, f"[Agent] Theme: {theme}\n")
     await store.append_log(job_id, f"[Agent] Auto-confirm: {auto_confirm}\n")
+    if editable_charts_tables:
+        await store.append_log(job_id, "[Agent] Editable charts & tables: True\n")
+    if cutout_images:
+        await store.append_log(job_id, "[Agent] Cutout images: True\n")
+    if native_hyperlinks:
+        await store.append_log(job_id, "[Agent] Native hyperlinks: True\n")
+    if icon_library_pref:
+        await store.append_log(job_id, f"[Agent] Icon library preference: {icon_library_pref}\n")
     await store.append_log(job_id, f"[Agent] Base URL: {agent_base_url}\n")
     await store.append_log(job_id, f"[Agent] API key prefix: {agent_api_key[:12]}...\n\n")
 
@@ -574,7 +694,18 @@ async def run_job(
         await store.append_log(job_id, f"[Agent] Project pre-init failed: {exc}\n")
 
     user_message = _build_user_message(
-        topic, canvas_format, model, uploaded_files, theme, slide_count_pref, image_usage_pref, project=project_info
+        topic,
+        canvas_format,
+        model,
+        uploaded_files,
+        theme,
+        slide_count_pref,
+        image_usage_pref,
+        project=project_info,
+        editable_charts_tables=editable_charts_tables,
+        cutout_images=cutout_images,
+        native_hyperlinks=native_hyperlinks,
+        icon_library_pref=icon_library_pref,
     )
     messages: list[dict[str, Any]] = [
         {"role": "user", "content": get_skill_md()},
@@ -959,6 +1090,14 @@ async def run_job(
                 reverse=True,
             )
 
+    elapsed_s = round(max(0.0, time.monotonic() - run_started_mono), 1)
+    if hasattr(store, "set_duration"):
+        store.set_duration(job_id, elapsed_s)
+    await store.append_log(
+        job_id,
+        f"\n[Timing] Generation completed in {_format_duration(elapsed_s)} ({elapsed_s:.1f}s)\n",
+    )
+
     if pptx_files:
         latest = pptx_files[0]
         store.set_status(job_id, "done")
@@ -968,6 +1107,7 @@ async def run_job(
                 "type": "job_done",
                 "download_url": f"/jobs/{job_id}/download",
                 "filename": latest.name,
+                "duration_seconds": elapsed_s,
             },
         )
     else:
@@ -978,5 +1118,6 @@ async def run_job(
                 "type": "job_done",
                 "download_url": f"/jobs/{job_id}/download",
                 "message": "Pipeline complete. PPTX will be generated on demand.",
+                "duration_seconds": elapsed_s,
             },
         )

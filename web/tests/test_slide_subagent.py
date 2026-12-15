@@ -467,7 +467,7 @@ def test_compact_prompt_has_all_hard_rules():
         os.environ["SLIDE_COMPACT_PROMPT"] = "0"
         try:
             legacy = ss.build_slide_messages(proj, 5, None, "", True, None)
-            assert len(legacy[0]["content"]) > 50_000
+            assert len(legacy[0]["content"]) > len(sysm)
         finally:
             os.environ.pop("SLIDE_COMPACT_PROMPT", None)
 
@@ -736,7 +736,7 @@ def test_icons_block_and_auto_resolve():
         finally:
             tl.REPO_ROOT = old_root
     block = agent_runner._project_block({"path": "/app/projects/x", "canvas": "ppt169", "sources": []})
-    assert "never list_dir the icon library" in block and 'pattern=\"chart\"' not in block and "STRATEGIST CATALOG" in block
+    assert "never list_dir templates/icons" in block and 'pattern=\"chart\"' not in block and "STRATEGIST CATALOG" in block
 
 
 def test_read_file_batch_and_compact_history():
@@ -789,10 +789,13 @@ def test_strategist_catalog_completeness():
         for stem in stems:
             assert stem in cat, (d, stem)
     assert len([p for p in (ref / "modes").glob("*.md") if p.stem != "_index"]) == 5
-    lock_ref = (REPO / "skills" / "ppt-master" / "templates" / "spec_lock_reference.md").read_text(encoding="utf-8")
-    ref_heads = set(_re.findall(r"^## (\w+)", lock_ref, _re.MULTILINE))
     skel_heads = set(_re.findall(r"^## (\w+)", sp._SPEC_LOCK_SKELETON, _re.MULTILINE))
-    assert ref_heads == skel_heads, (ref_heads ^ skel_heads)
+    expected_heads = {
+        "canvas", "communication", "mode", "visual_style", "colors",
+        "typography", "icons", "images", "page_rhythm", "page_visualizations",
+        "pptx_structure", "forbidden",
+    }
+    assert skel_heads == expected_heads, (skel_heads ^ expected_heads)
     assert "DO NOT need to be read" in cat and "BATCH your tool calls" in sp.get_system_prompt()
 
 
@@ -824,14 +827,14 @@ class _Env:
 def test_image_models_allowlist_parsing_and_default():
     from web import image_models as im
     with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL=None):
-        assert im.allowed_models() == ["gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image"]
-        assert im.default_model() == "gpt-image-2"
+        assert im.allowed_models() == ["gpt-image-2.5-sunburst", "gpt-image-2", "gpt-image-2.5-flare", "gemini-3.1-flash-image"]
+        assert im.default_model() == "gpt-image-2.5-sunburst"
     with _Env(IMAGE_MODELS_ALLOWED="  a-model ,b-model,, a-model ", OPENAI_MODEL=" b-model "):
         assert im.allowed_models() == ["a-model", "b-model"]
         assert im.default_model() == "b-model"
         assert im.is_allowed("a-model") and not im.is_allowed("gpt-image-1") and not im.is_allowed(None)
     with _Env(IMAGE_MODELS_ALLOWED="   ", OPENAI_MODEL=""):
-        assert len(im.allowed_models()) == 4 and im.default_model() == "gpt-image-2"
+        assert len(im.allowed_models()) == 4 and im.default_model() == "gpt-image-2.5-sunburst"
 
 
 def test_image_models_manifest_sanitizing():
@@ -869,12 +872,12 @@ def test_image_models_cli_flag_sanitizing():
     with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL=None):
         args, notes = im.sanitize_image_gen_call(["a prompt", "--model", "gpt-image-1", "--aspect_ratio", "16:9"], lambda p: Path(p))
         assert args == ["a prompt", "--aspect_ratio", "16:9"]
-        assert notes == ["[image-model-allowlist] cli: model 'gpt-image-1' not allowed -> using default 'gpt-image-2'"]
+        assert notes == ["[image-model-allowlist] cli: model 'gpt-image-1' not allowed -> using default 'gpt-image-2.5-sunburst'"]
         args, notes = im.sanitize_image_gen_call(["p", "-m", "gpt-image-1-mini"], lambda p: Path(p))
         assert args == ["p"] and len(notes) == 1
         args, notes = im.sanitize_image_gen_call(["p", "--model=gemini-3-pro-image", "-f", "x"], lambda p: Path(p))
         assert args == ["p", "-f", "x"] and len(notes) == 1
-        for ok in ("gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image"):
+        for ok in ("gpt-image-2.5-sunburst", "gpt-image-2", "gpt-image-2.5-flare", "gemini-3.1-flash-image"):
             args, notes = im.sanitize_image_gen_call(["p", "--model", ok], lambda p: Path(p))
             assert args == ["p", "--model", ok] and notes == []
 
@@ -918,9 +921,9 @@ def test_project_block_lists_image_models():
     with _Env(IMAGE_MODELS_ALLOWED=None, OPENAI_MODEL=None):
         block = agent_runner._project_block({"path": "/app/projects/x", "canvas": "ppt169", "sources": []})
         sec = block.split("IMAGE MODELS", 1)[1].split("STRATEGIST CATALOG", 1)[0]
-        assert len(sec) < 900, len(sec)
-        assert "default = gpt-image-2." in sec
-        for n in ("gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gemini-3.1-flash-image"):
+        assert len(sec) < 950, len(sec)
+        assert "default = gpt-image-2.5-sunburst." in sec
+        for n in ("gpt-image-2.5-sunburst", "gpt-image-2", "gpt-image-2.5-flare", "gemini-3.1-flash-image"):
             assert n in sec
         import re as _re
         for n in REMOVED_IMAGE_MODELS:  # exact-token check
@@ -930,6 +933,492 @@ def test_project_block_lists_image_models():
         sec = agent_runner._project_block({"path": "/p", "sources": []})
         assert "x-model" in sec and "gpt-image-2.5-sunburst" not in sec
 
+
+def test_v7_spec_lock_and_catalog_and_guards():
+    from web import skill_prompt as sp
+    cat = sp.build_strategist_catalog()
+    assert "<!-- ppt-master-schema: spec-lock/v1 -->" in cat
+    assert "## communication" in cat and "## page_visualizations" in cat and "## pptx_structure" in cat
+    assert "simple-icons" in cat and "phosphor-duotone" in cat
+    # svg_editor/server.py interception
+    res = _run(dispatch_tool("run_script", {"script": "skills/ppt-master/scripts/svg_editor/server.py", "args": []}, "j", FakeStore()))
+    assert res["returncode"] == 0 and "disabled" in res["output"]
+    # v7.1.0 spec_lock parsing with pipe-delimited images + page_visualizations
+    with tempfile.TemporaryDirectory() as t:
+        p = Path(t) / "proj"
+        p.mkdir()
+        (p / "spec_lock.md").write_text(
+            "<!-- ppt-master-schema: spec-lock/v1 -->\n# Execution Lock\n"
+            "## canvas\n- viewBox: 0 0 1280 720\n"
+            "## communication\n- primary_language: ja\n"
+            "## images\n- img_hero: images/hero.png | source=ai | crop=no-crop\n"
+            "## page_visualizations\n- P03: chart/line_chart\n",
+            encoding="utf-8",
+        )
+        _raw, info = ss.read_spec_lock(p)
+        assert info["primary_language"] == "ja"
+        assert info["images"]["img_hero"] == "images/hero.png"
+        assert info["page_visualizations"]["P03"] == "chart/line_chart"
+
+
+
+def test_new_v7_job_options_prompt_and_store():
+    # 1. Defaults must not inject optional v7 feature directives
+    default_msg = agent_runner._build_user_message("Quarterly Review", "ppt169", "gpt-5", [])
+    assert isinstance(default_msg, str)
+    for forbidden in (
+        "Editable Native PowerPoint Charts & Tables",
+        "Native-ready=yes",
+        "data-pptx-replace-with",
+        "Transparent Cutout / Isolated Illustrations",
+        '"background": "transparent"',
+        "Native PowerPoint Hyperlinks",
+        "**Hyperlinks**",
+        "#slide-N",
+        "icon library preference",
+    ):
+        assert forbidden not in default_msg, f"Unexpected default directive: {forbidden}"
+
+    # 2. All toggles enabled + tabler-outline icon library preference
+    full_msg = agent_runner._build_user_message(
+        "Quarterly Review",
+        "ppt169",
+        "gpt-5",
+        [],
+        editable_charts_tables=True,
+        cutout_images=True,
+        native_hyperlinks=True,
+        icon_library_pref="tabler-outline",
+    )
+    assert "Native-ready=yes" in full_msg
+    assert "## page_visualizations" in full_msg
+    assert 'data-pptx-replace-with="chart"' in full_msg
+    assert 'data-pptx-replace-with="table"' in full_msg
+    assert "--native-charts-and-tables" in full_msg
+    assert '"background": "transparent"' in full_msg
+    assert 'preserveAspectRatio="xMidYMid meet"' in full_msg
+    assert "**Hyperlinks**" in full_msg
+    assert "#slide-N" in full_msg
+    assert '<a href="...">` links' in full_msg
+    assert "User's icon library preference: **tabler-outline**." in full_msg
+    assert "`icons.library: tabler-outline` (and set `icons.stroke_width: 1.5` or `2`) in `spec_lock.md`" in full_msg
+    assert "use only `tabler-outline` icons" in full_msg
+
+    # 3. Remaining icon_library_pref variants
+    msg_phosphor = agent_runner._build_user_message(
+        "Quarterly Review", "ppt169", "gpt-5", [], icon_library_pref="phosphor-duotone"
+    )
+    assert "User's icon library preference: **phosphor-duotone**." in msg_phosphor
+    assert "`icons.library: phosphor-duotone` in `spec_lock.md`" in msg_phosphor
+    assert "icons.stroke_width" not in msg_phosphor
+    assert "use only `phosphor-duotone` icons" in msg_phosphor
+
+    msg_simple = agent_runner._build_user_message(
+        "Quarterly Review", "ppt169", "gpt-5", [], icon_library_pref="simple-icons"
+    )
+    assert "User's icon library preference: **simple-icons** (brand/tech marks)." in msg_simple
+    assert "`icons.library` to be one of `tabler-outline|tabler-filled|chunk-filled|phosphor-duotone|none`" in msg_simple
+    assert "`simple-icons/<brand>`" in msg_simple
+    assert "`icons.inventory`" in msg_simple
+
+    msg_none = agent_runner._build_user_message(
+        "Quarterly Review", "ppt169", "gpt-5", [], icon_library_pref="none"
+    )
+    assert "User's icon library preference: **none** (no bundled icons)." in msg_none
+    assert "`icons.library: none` and `icons.inventory: none` in `spec_lock.md`, skip `icon_sync.py`" in msg_none
+
+    # 4. JobStore SQLite schema creation, legacy migration, and bool coercion
+    import sqlite3
+    import web.job_store as js_mod
+
+    if hasattr(js_mod, "_init_db"):
+        orig_db = js_mod.DB_PATH
+        orig_projects = js_mod.PROJECTS_DIR
+        created_ids: list[str] = []
+        try:
+            with tempfile.TemporaryDirectory() as t:
+                tmp_root = Path(t)
+                js_mod.PROJECTS_DIR = tmp_root / "projects"
+                js_mod.PROJECTS_DIR.mkdir()
+
+                # Fresh DB schema
+                fresh_db = tmp_root / "fresh.db"
+                js_mod.DB_PATH = fresh_db
+                js_mod._init_db()
+                with sqlite3.connect(str(fresh_db)) as conn:
+                    cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+                assert "native_charts_tables" in cols
+
+                store = js_mod.JobStore()
+                jid_true = store.create_job(topic="Native On", model="gpt-5", native_charts_tables=True)
+                jid_false = store.create_job(topic="Native Off", model="gpt-5")
+                created_ids.extend([jid_true, jid_false])
+
+                got_true = store.get_job(jid_true)
+                got_false = store.get_job(jid_false)
+                assert got_true is not None and got_true["native_charts_tables"] is True
+                assert got_false is not None and got_false["native_charts_tables"] is False
+
+                store.set_project_path(jid_true, str(js_mod.PROJECTS_DIR / "deck_true"))
+                store.set_project_path(jid_false, str(js_mod.PROJECTS_DIR / "deck_false"))
+                store.set_status(jid_true, "done")
+                store.set_status(jid_false, "done")
+                listed = {j["id"]: j for j in store.list_jobs()}
+                assert listed[jid_true]["native_charts_tables"] is True
+                assert listed[jid_false]["native_charts_tables"] is False
+
+                # Legacy DB without native_charts_tables column migrates cleanly
+                legacy_db = tmp_root / "legacy.db"
+                with sqlite3.connect(str(legacy_db)) as conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE jobs (
+                            id TEXT PRIMARY KEY,
+                            status TEXT NOT NULL DEFAULT 'queued',
+                            project_path TEXT,
+                            log TEXT NOT NULL DEFAULT '',
+                            confirm_data TEXT,
+                            confirm_result TEXT,
+                            error_message TEXT,
+                            topic TEXT,
+                            model TEXT,
+                            slide_count INTEGER NOT NULL DEFAULT 0,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    conn.execute(
+                        "INSERT INTO jobs (id, status, project_path, topic, model, slide_count, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("legacy-1", "done", str(js_mod.PROJECTS_DIR / "deck_legacy"), "Old Deck", "gpt-5", 3,
+                         "2026-01-01T00:00:00", "2026-01-01T00:00:00"),
+                    )
+                    conn.commit()
+
+                js_mod.DB_PATH = legacy_db
+                js_mod._init_db()
+                with sqlite3.connect(str(legacy_db)) as conn:
+                    migrated_cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+                assert "native_charts_tables" in migrated_cols
+
+                legacy_job = store.get_job("legacy-1")
+                assert legacy_job is not None and legacy_job["native_charts_tables"] is False
+
+                jid_migrated = store.create_job(topic="Migrated On", model="gpt-5", native_charts_tables=True)
+                created_ids.append(jid_migrated)
+                store.set_project_path(jid_migrated, str(js_mod.PROJECTS_DIR / "deck_migrated"))
+                store.set_status(jid_migrated, "done")
+
+                migrated_list = {j["id"]: j for j in store.list_jobs()}
+                assert migrated_list["legacy-1"]["native_charts_tables"] is False
+                assert migrated_list[jid_migrated]["native_charts_tables"] is True
+        finally:
+            js_mod.DB_PATH = orig_db
+            js_mod.PROJECTS_DIR = orig_projects
+            for jid in created_ids:
+                js_mod._confirm_events.pop(jid, None)
+                js_mod._cancel_events.pop(jid, None)
+                js_mod._log_queues.pop(jid, None)
+                js_mod._log_len.pop(jid, None)
+
+
+def test_generation_duration_formatting_and_store():
+    # 1. Human-readable duration formatting
+    assert agent_runner._format_duration(0) == "0s"
+    assert agent_runner._format_duration(42) == "42s"
+    assert agent_runner._format_duration(135) == "2m 15s"
+    assert agent_runner._format_duration(3912) == "1h 05m 12s"
+
+    # 2. JobStore SQLite duration_seconds persistence, non-mutating updated_at, and legacy fallback
+    import sqlite3
+    import web.job_store as js_mod
+
+    if hasattr(js_mod, "_init_db"):
+        orig_db = js_mod.DB_PATH
+        orig_projects = js_mod.PROJECTS_DIR
+        created_ids: list[str] = []
+        try:
+            with tempfile.TemporaryDirectory() as t:
+                tmp_root = Path(t)
+                js_mod.PROJECTS_DIR = tmp_root / "projects"
+                js_mod.PROJECTS_DIR.mkdir()
+
+                # Fresh DB schema
+                fresh_db = tmp_root / "fresh.db"
+                js_mod.DB_PATH = fresh_db
+                js_mod._init_db()
+                with sqlite3.connect(str(fresh_db)) as conn:
+                    cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+                assert "duration_seconds" in cols
+
+                store = js_mod.JobStore()
+                jid = store.create_job(topic="Timed Deck", model="gpt-5")
+                created_ids.append(jid)
+                store.set_project_path(jid, str(js_mod.PROJECTS_DIR / "timed_deck"))
+                store.set_status(jid, "done")
+
+                before = store.get_job(jid)
+                assert before is not None
+                updated_before = before["updated_at"]
+
+                store.set_duration(jid, 125.43)
+                after = store.get_job(jid)
+                assert after is not None
+                assert after["duration_seconds"] == 125.4
+                assert after["updated_at"] == updated_before
+
+                listed = {j["id"]: j for j in store.list_jobs()}
+                assert listed[jid]["duration_seconds"] == 125.4
+
+                # Legacy DB without duration_seconds column migrates cleanly
+                legacy_db = tmp_root / "legacy.db"
+                with sqlite3.connect(str(legacy_db)) as conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE jobs (
+                            id TEXT PRIMARY KEY,
+                            status TEXT NOT NULL DEFAULT 'queued',
+                            project_path TEXT,
+                            log TEXT NOT NULL DEFAULT '',
+                            confirm_data TEXT,
+                            confirm_result TEXT,
+                            error_message TEXT,
+                            topic TEXT,
+                            model TEXT,
+                            slide_count INTEGER NOT NULL DEFAULT 0,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    legacy_rows = [
+                        ("legacy-ok", "done", str(js_mod.PROJECTS_DIR / "deck_ok"), "OK", "gpt-5", 3,
+                         "2026-01-01T00:00:00", "2026-01-01T00:03:05.440000"),
+                        ("legacy-86400", "done", str(js_mod.PROJECTS_DIR / "deck_86400"), "Long", "gpt-5", 3,
+                         "2026-01-01T00:00:00", "2026-01-02T00:00:00"),
+                        ("legacy-zero", "done", str(js_mod.PROJECTS_DIR / "deck_zero"), "Zero", "gpt-5", 3,
+                         "2026-01-01T00:00:00", "2026-01-01T00:00:00"),
+                        ("legacy-neg", "done", str(js_mod.PROJECTS_DIR / "deck_neg"), "Neg", "gpt-5", 3,
+                         "2026-01-01T00:01:00", "2026-01-01T00:00:00"),
+                    ]
+                    conn.executemany(
+                        "INSERT INTO jobs (id, status, project_path, topic, model, slide_count, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        legacy_rows,
+                    )
+                    conn.commit()
+
+                js_mod.DB_PATH = legacy_db
+                js_mod._init_db()
+                with sqlite3.connect(str(legacy_db)) as conn:
+                    migrated_cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+                assert "duration_seconds" in migrated_cols
+
+                assert store.get_job("legacy-ok")["duration_seconds"] == 185.4
+                assert store.get_job("legacy-86400")["duration_seconds"] is None
+                assert store.get_job("legacy-zero")["duration_seconds"] is None
+                assert store.get_job("legacy-neg")["duration_seconds"] is None
+
+                migrated_list = {j["id"]: j for j in store.list_jobs()}
+                assert migrated_list["legacy-ok"]["duration_seconds"] == 185.4
+                assert migrated_list["legacy-86400"]["duration_seconds"] is None
+                assert migrated_list["legacy-zero"]["duration_seconds"] is None
+                assert migrated_list["legacy-neg"]["duration_seconds"] is None
+        finally:
+            js_mod.DB_PATH = orig_db
+            js_mod.PROJECTS_DIR = orig_projects
+            for jid in created_ids:
+                js_mod._confirm_events.pop(jid, None)
+                js_mod._cancel_events.pop(jid, None)
+                js_mod._log_queues.pop(jid, None)
+                js_mod._log_len.pop(jid, None)
+
+
+def test_v7_native_fallback_stamping_and_image_status_sync():
+    # 1. _sync_design_spec_image_statuses updates existing Pending rows by Acquire via,
+    #    leaves missing Pending rows untouched, and is idempotent on repeat calls.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        proj = _make_project(tmp)
+        img_dir = proj / "images"
+        img_dir.mkdir(exist_ok=True)
+        (img_dir / "hero_ai.png").write_bytes(b"png")
+        (img_dir / "photo_web.jpg").write_bytes(b"jpg")
+        (img_dir / "logo_user.png").write_bytes(b"png")
+
+        spec_content = (
+            "# Design Spec\n\n"
+            "## VIII. Image Resource List\n\n"
+            "| Filename | Acquire via | Target Page | Status |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `hero_ai.png` | ai | P01 | Pending |\n"
+            "| `photo_web.jpg` | web | P02 | Pending |\n"
+            "| `logo_user.png` | user | P03 | Pending |\n"
+            "| `missing.png` | ai | P04 | Pending |\n\n"
+            "## IX. Page-by-Page Outline\n\n"
+            "#### Slide 01 - Overview\n"
+            "- **Title**: Overview\n"
+            "- **Layout**: Clean title\n\n"
+            "#### Slide 02 - Sales Comparison\n"
+            "- **Title**: Sales Comparison\n"
+            "- **Native-ready**: grouped_bar_chart=yes\n"
+        )
+        (proj / "design_spec.md").write_text(spec_content, encoding="utf-8")
+
+        updated_first = ss._sync_design_spec_image_statuses(proj)
+        assert updated_first == 3, updated_first
+        synced = (proj / "design_spec.md").read_text(encoding="utf-8")
+        assert "| `hero_ai.png` | ai | P01 | Generated |" in synced, synced
+        assert "| `photo_web.jpg` | web | P02 | Sourced |" in synced, synced
+        assert "| `logo_user.png` | user | P03 | Existing |" in synced, synced
+        assert "| `missing.png` | ai | P04 | Pending |" in synced, synced
+
+        updated_second = ss._sync_design_spec_image_statuses(proj)
+        assert updated_second == 0, updated_second
+
+        # 2. build_slide_messages injects <native_data_interface> iff Native-ready has =yes
+        msgs_plain = ss.build_slide_messages(proj, 1, "01_overview.svg", "", False, None)
+        assert "<native_data_interface>" not in msgs_plain[1]["content"]
+
+        msgs_native = ss.build_slide_messages(proj, 2, "02_sales.svg", "", False, None)
+        assert "<native_data_interface>" in msgs_native[1]["content"]
+
+        # 3. _stamp_native_fallbacks returns (True, "") on plain SVGs and stamps
+        #    data-pptx-fallback-sha256 onto a valid native chart <g> element.
+        plain_svg = proj / "svg_output" / "01_plain.svg"
+        plain_svg.write_text(GOOD_SVG, encoding="utf-8")
+        assert ss._stamp_native_fallbacks(plain_svg) == (True, "")
+        assert "data-pptx-fallback-sha256=" not in plain_svg.read_text(encoding="utf-8")
+
+        chart_svg = proj / "svg_output" / "02_chart.svg"
+        chart_svg.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">'
+            '<rect width="1280" height="720" fill="#FFFFFF"/>'
+            '<g id="grouped_bar_chart" data-pptx-bounds="80 140 1120 460" data-pptx-replace-with="chart">'
+            '<metadata type="application/json">'
+            '{"name":"grouped_bar_chart","x":80,"y":140,"width":1120,"height":460,"type":"column",'
+            '"categories":["Q1","Q2"],"series":[{"name":"2025","values":[10,20]}]}'
+            '</metadata>'
+            '<rect x="200" y="300" width="80" height="200" fill="#2563EB"/>'
+            '<rect x="420" y="200" width="80" height="300" fill="#2563EB"/>'
+            '</g></svg>',
+            encoding="utf-8",
+        )
+        ok, msg = ss._stamp_native_fallbacks(chart_svg)
+        assert ok is True, msg
+        stamped_text = chart_svg.read_text(encoding="utf-8")
+        assert 'data-pptx-fallback-sha256="' in stamped_text, stamped_text
+        # Verify attribute is on the <g> element itself
+        g_open = stamped_text[stamped_text.index("<g "):stamped_text.index(">", stamped_text.index("<g ")) + 1]
+        assert "data-pptx-replace-with=\"chart\"" in g_open and "data-pptx-fallback-sha256=\"" in g_open, g_open
+
+
+def test_native_projection_blocker_promotion_and_checklist():
+    with tempfile.TemporaryDirectory() as t:
+        table_svg = Path(t) / "02_table.svg"
+        table_svg.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720" font-family="Arial">'
+            '<rect width="1280" height="720" fill="#FFFFFF"/>'
+            '<g id="tea_table" data-pptx-bounds="80 140 1120 300" data-pptx-replace-with="table">'
+            '<metadata type="application/json">'
+            '{"schema":"ppt-master.semantic-table.v2","name":"tea_table","x":80,"y":140,"width":1120,"height":300,'
+            '"columns":["Cultivar","Region"],'
+            '"rows":[["Sencha","Shizuoka"],["Gyokuro","Uji"]]}'
+            '</metadata>'
+            '<rect x="80" y="140" width="1120" height="60" fill="#1F4E3D"/>'
+            '<text x="100" y="176" font-size="18" font-weight="700" text-anchor="start" fill="#FFFFFF">Cultivar</text>'
+            '<text x="660" y="176" font-size="18" font-weight="700" text-anchor="start" fill="#FFFFFF">Region</text>'
+            '<rect x="80" y="200" width="1120" height="120" fill="#F8FAF8"/>'
+            '<text x="100" y="250" font-size="16" fill="#1A1A1A">Sencha</text>'
+            '<text x="660" y="250" font-size="16" fill="#1A1A1A">Shizuoka</text>'
+            '<rect x="80" y="320" width="1120" height="120" fill="#FFFFFF"/>'
+            '<text x="100" y="370" font-size="16" fill="#1A1A1A">Gyokuro</text>'
+            '<text x="660" y="370" font-size="16" fill="#1A1A1A">Uji</text>'
+            '</g></svg>',
+            encoding="utf-8",
+        )
+        ok, msg = ss._stamp_native_fallbacks(table_svg)
+        assert ok is True, msg
+        qc = ss._run_quality_check(table_svg)
+        assert qc["checked"] is True, qc
+        assert any(ss._NATIVE_EXPORT_BLOCKER in str(e) for e in qc["errors"]), qc
+        assert not any(ss._NATIVE_EXPORT_BLOCKER in str(w) for w in qc["warnings"]), qc
+
+    block = ss._native_data_interface_block()
+    for token in ("SVG-FIRST PROJECTION CHECKLIST", "columns[]", "show_legend", "major_unit", "show_value"):
+        assert token in block, (token, block)
+
+
+
+def test_auto_native_charts_tables_resolution():
+    try:
+        from web import server as srv
+    except (ImportError, OSError):
+        return  # host run without fastapi or /app
+
+    class _JobStubStore:
+        def __init__(self, jobs):
+            self._jobs = jobs
+
+        def get_job(self, job_id):
+            return self._jobs.get(job_id)
+
+    with tempfile.TemporaryDirectory() as t:
+        root = Path(t)
+
+        empty_dir = root / "empty"
+        empty_dir.mkdir()
+
+        plain_dir = root / "plain"
+        (plain_dir / "svg_output").mkdir(parents=True)
+        (plain_dir / "svg_output" / "01_plain.svg").write_text(GOOD_SVG, encoding="utf-8")
+
+        chart_dir = root / "chart"
+        (chart_dir / "svg_output").mkdir(parents=True)
+        (chart_dir / "svg_output" / "01_chart.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720">'
+            '<g id="c1" data-pptx-replace-with="chart"></g></svg>',
+            encoding="utf-8",
+        )
+
+        table_dir = root / "table"
+        (table_dir / "svg_output").mkdir(parents=True)
+        (table_dir / "svg_output" / "01_table.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720">'
+            '<g id="t1" data-pptx-replace-with="table"></g></svg>',
+            encoding="utf-8",
+        )
+
+        assert srv._has_native_chart_or_table_markers(empty_dir) is False
+        assert srv._has_native_chart_or_table_markers(plain_dir) is False
+        assert srv._has_native_chart_or_table_markers(chart_dir) is True
+        assert srv._has_native_chart_or_table_markers(table_dir) is True
+
+        orig_store = srv.store
+        srv.store = _JobStubStore({
+            "job-native-on": {"id": "job-native-on", "native_charts_tables": True},
+            "job-native-off": {"id": "job-native-off", "native_charts_tables": False},
+        })
+        try:
+            # Explicit True/False overrides always win
+            assert srv._resolve_native_charts_tables("job-native-off", plain_dir, True) is True
+            assert srv._resolve_native_charts_tables("job-native-on", chart_dir, False) is False
+            assert srv._resolve_native_charts_tables("orphan-job", plain_dir, True) is True
+            assert srv._resolve_native_charts_tables("orphan-job", table_dir, False) is False
+
+            # Tracked job with native_charts_tables=True + chart marker -> True
+            assert srv._resolve_native_charts_tables("job-native-on", chart_dir, None) is True
+            # Tracked job with native_charts_tables=True + plain SVGs -> False
+            assert srv._resolve_native_charts_tables("job-native-on", plain_dir, None) is False
+            # Tracked job with native_charts_tables=False + table marker -> False
+            assert srv._resolve_native_charts_tables("job-native-off", table_dir, None) is False
+
+            # Orphan directory (store.get_job returns None): marker-driven
+            assert srv._resolve_native_charts_tables("orphan-job", table_dir, None) is True
+            assert srv._resolve_native_charts_tables("orphan-job", plain_dir, None) is False
+        finally:
+            srv.store = orig_store
 
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

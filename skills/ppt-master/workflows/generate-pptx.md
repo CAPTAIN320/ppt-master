@@ -1,0 +1,241 @@
+---
+description: Default Generate PPTX authority for source intake, planning, SVG authoring, quality gates, and native PPTX export.
+---
+
+# Generate PPTX Route
+
+> Load only after [`routing.md`](./routing.md) selects Default Generate or its Default Beautify profile. Explicit Quick loads [`quick-generate.md`](./profiles/quick-generate.md) instead.
+
+**Hard rule — runtime paths**: expand every package path from `SKILL_DIR` inside each tool call; never `cd` or rely on CWD.
+
+**Pipeline**: `Sources → [Topic Research] → Init → Template Prep → Stage-1 Confirm → [Install Template] → Stage-2 Solution → [Image Acquisition] → Executor + Live Preview → Quality Check → Post-processing → Export`
+
+- Page SVG authoring stays with the current main agent ([`executor-base.md`](../references/executor-base.md) §3). Gate checklists are internal: emit at most one compact status line on pass, or only blocking items on failure.
+- **SVG page-design boundary**: `svg_output/` is the sole visible slide source ([`shared-standards-core.md`](../references/shared-standards-core.md) §4.0). Export compiles only the route's explicit structure contract (`flat` vs `structured`) and never reads `svg_final/`.
+- **Cross-cutting authorities**: [`artifact-ownership.md`](../references/artifact-ownership.md) (fact channels & regeneration) · [`failure-recovery.md`](./governance/failure-recovery.md) (stop/resume) · [`confirm-surface.md`](../references/confirm-surface.md) & [`confirm_ui.md`](../scripts/docs/confirm_ui.md) (confirmation UI & payloads) · [`apply-template-workspace.md`](./stages/apply-template-workspace.md) (template validation/installation).
+
+---
+
+## Workflow
+
+### Step 1: Source Content Processing
+
+🚧 **GATE**: user supplied a topic/goal and any initial material.
+
+| Input | Action |
+|---|---|
+| PDF / Office / XLSX / PPTX / EPUB / HTML / LaTeX / RST / URL | `python3 ${SKILL_DIR}/scripts/source_to_md.py <file_or_URL_or_dir> [...]` (`-t` only if ambiguous; `-o` only if required) |
+| CSV / TSV / wide public dataset | Read plain text directly; slice wide datasets/workbooks with a short read-only Python snippet instead of reading whole |
+| Markdown / chat text | Read directly |
+| Topic only | Run [`topic-research`](stages/topic-research.md) first; Step 2 imports its pair without expanding facts URLs |
+
+Backend & orientation-review details live in [`conversion.md`](../scripts/docs/conversion.md). After reading all sources, run `topic-research` **only** for factual gaps where the requested outcome would otherwise invent or omit externally verifiable claims (closed corpora stay inside supplied material). Embedded Office **EMF/WMF** vectors land in `images/` as first-class assets — never convert them to PNG (blank browser preview is expected).
+
+---
+
+### Step 2: Project Initialization
+
+🚧 **GATE**: Step 1 complete.
+
+```bash
+python3 ${SKILL_DIR}/scripts/project_manager.py init <project_name>
+python3 ${SKILL_DIR}/scripts/project_manager.py import-sources <project_path> [<source_files_or_dirs...>] [<research_slug>.md <research_slug>.facts.json]
+```
+
+- **Truthful canvas token**: pass `--format <registered_format>` only when an explicit user/source fact fixes an exact registered canvas ([`canvas-formats.md`](../references/canvas-formats.md)); otherwise confirm canvas in Stage 1.
+- **Import** — Keep the original sources and Step 1 Markdown sidecars, including both locations when `-o` wrote elsewhere. When `topic-research` runs, append its Markdown and facts JSON to the same import without fetching facts URLs. Read both imported research files fully before planning.
+- **Verification** — `import-sources` exits `0` if any input converts. Check `skipped` reasons and treat skipped inputs as absent ([`project.md`](../scripts/docs/project.md)).
+- **Workflow log**: `init` creates cold audit log `<project_path>/validation/workflow.log` (tools append automatically; use `workflow_log.py` only for material handoffs/manual recovery; never read during generation).
+
+---
+
+### Step 3: Template Candidate Preparation
+
+Silent internal prep (no UI, question, receipt, or installation; read only frontmatter needed for kind/canvas of an exact supplied root). Candidates follow [`routing.md`](./routing.md) §7 (raw PPTX is source, not a template workspace).
+
+- Resolve surface under [`confirm-surface.md`](../references/confirm-surface.md).
+- **UI branch**: embed `template_options` in `recommendations.stage1.json` (`schema_version: 1`, `phase: "template"`, UI `lang`, `explicit_workspace_roots`, `default_mode`: `templates` if explicit template intent or supplied root, else `free_design`; preselect only a sole supplied root). Do not launch yet.
+- **Chat / delegated branch**: retain the same candidate boundary in context; create no UI artifact.
+
+---
+
+### Step 4: Strategist Phase (MANDATORY)
+
+🚧 **GATE**: Steps 1–3 complete.
+
+**Hard rule — a template never rewrites the goal**: audience, intent, outcome, core message, delivery context, and afterlife come strictly from user request, sources, and project init — never bent by candidate summaries or prototypes. Template facts already in context may inform only recommended canvas and page range.
+
+Load planning core in one batch (plus `analysis/source_profile.json` digests; content comes from `sources/`, never digests — see `artifact-ownership.md` §§1–2):
+
+```
+Read ${SKILL_DIR}/references/strategist.md
+Read ${SKILL_DIR}/references/plan-core.md
+Read ${SKILL_DIR}/references/canvas-formats.md
+```
+
+- If `images/` is non-empty, run `python3 ${SKILL_DIR}/scripts/analyze_images.py <project_path>/images` and read `analysis/image_analysis.csv` before planning.
+- If confirmed `delivery_context` is recorded/self-running/video or input is a final/literal narration script, load [`video-design.md`](../references/video-design.md) before Stage 2 and roster authoring.
+
+⛔ **BLOCKING — two-stage confirmation** (unless explicitly delegated; only the user confirms — never fabricate receipts or auto-submit):
+
+1. **Stage 1 (UI branch)**: write `recommendations.stage1.json` (with `template_options`) without opening candidate specs/prototypes; launch daemon, post the `confirm-surface.md` localized URL + summary handoff, then wait:
+   ```bash
+   python3 ${SKILL_DIR}/scripts/confirm_ui/server.py <project_path> --daemon
+   python3 ${SKILL_DIR}/scripts/confirm_ui/server.py <project_path> --wait-only --wait-stage stage1
+   ```
+   **Hard rule — Stage 1 is intermediate**: exit `0` means continue immediately (never end turn). Read `result.json` + `template_selection.json` once.
+2. **Template installation**: for `templates`, run [`apply-template-workspace.md`](./stages/apply-template-workspace.md) on every confirmed root, then load [`strategist-template.md`](../references/strategist-template.md); for `free_design`, skip.
+3. **Stage 2 capability batch** — If installation changed `images/`, refresh the image analysis before recommendations. Load the following together before constructing all three directions under [`strategist.md`](../references/strategist.md) §d.
+   ```
+   Read ${SKILL_DIR}/references/strategist-image.md
+   Read ${SKILL_DIR}/references/modes/_index.md
+   Read ${SKILL_DIR}/references/visual-styles/_index.md
+   Read ${SKILL_DIR}/references/image-renderings/_index.md
+   Read ${SKILL_DIR}/templates/icons/README.md
+   Read ${SKILL_DIR}/templates/charts/chart-vocabulary.md
+   Read ${SKILL_DIR}/templates/tables/table-vocabulary.md
+   ```
+4. **Stage 2 wait & shutdown**: write `recommendations.stage2.json` (`stage: "stage2"`, `selection_sha256` from server receipt) without modifying Stage 1, wait, read final `result.json` **once** (`stage: final`, `status: confirmed`), then always shut down:
+   ```bash
+   python3 ${SKILL_DIR}/scripts/confirm_ui/server.py <project_path> --wait-only
+   python3 ${SKILL_DIR}/scripts/confirm_ui/server.py <project_path> --shutdown
+   ```
+   On UI→chat switch or launch failure, follow `confirm-surface.md` §1. Chat/delegated branches preserve the exact same Stage-1 → install → Stage-2 state without UI files.
+
+**Production outcomes** — Resolve Speaker Notes, Custom Animations, and Narration Audio from the latest explicit instruction, then final Stage-2 proactive values, then defaults `true / true / false`. Retain raw fields as evidence. Record effective outcomes and provenance only in `design_spec.md` §I, never in the lock.
+
+⛔ **BLOCKING — narration dependency** — If narration is on and the user explicitly disabled notes, stop before writing either row. Ask one question in the user's language — disable narration too, or keep the notes required for narration? Wait for the answer. If narration is on and notes are off only by default or proactive choice, enable notes and record `Narration Audio dependency` as their provenance.
+
+⛔ **GATE — final confirmation → Design Spec → optional refine → lock**
+
+1. Read `${SKILL_DIR}/templates/design_spec_reference.md` and write `design_spec.md` §§I–X once at the confirmed `design_spec_depth` from retained confirmation and sources ([`strategist.md`](../references/strategist.md) §§1, 6.2). Never reopen `result.json`.
+   - If §VI uses bundled icons, search concepts first via `icon_sync.py search <term> --library <lib>` (`plan-core.md` §6.3), then sync the curated pool in one batch with `python3 ${SKILL_DIR}/scripts/icon_sync.py <project_path> <lib/name> [...]`. Retry misses via `icon_sync.py search` within the chosen library until clean.
+2. Audit field by field against retained confirmation (**Gate 1**).
+3. If `refine_spec: true`, run [`refine-spec`](stages/refine-spec.md) and wait for explicit chat approval before locking.
+4. Read `${SKILL_DIR}/templates/spec_lock_reference.md`, write `spec_lock.md` once from the approved Design Spec + context, verify lock fidelity (**Gate 2**), and run `python3 ${SKILL_DIR}/scripts/project_manager.py validate <project_path>`.
+5. After Gate 2, write any [`video-design.md`](../references/video-design.md) §3 pre-SVG narration (supplied final/literal script verbatim, or Default self-authored recorded/self-running narration) to `notes/total.md` once before Step 5. Split only in Step 7.1.
+
+- **Confirmation 💡 notes** (in user's language): always offer opt-in Design Spec review (`refine_spec`, default OFF); add a split-mode handoff note (`resume-execute`) only when `split` is selected or the session is genuinely heavy.
+
+---
+
+### Step 5: Image Acquisition Phase (Conditional)
+
+🚧 **GATE**: `design_spec.md` and `spec_lock.md` exist. **Trigger**: §VIII has any `ai`, `web`, `slice`, or pending `Derived from` row (skip for prepared-user-only or `placeholder`-only plans).
+
+Read `${SKILL_DIR}/references/image-base.md` plus only the triggered modules:
+
+| Row type | Reference | Command / Rule |
+|---|---|---|
+| `ai` | `image-generator.md` | Resolve path under §7 (§I wins over `IMAGE_BACKEND`), write `images/image_prompts.json`, run `image_gen.py --render-md images/image_prompts.json`, then execute (`--manifest` for Path A, host tool for Path B, stop for `manual`) |
+| `web` | `image-searcher.md` | `image_search.py` (`--batch images/image_queries.json` for ≥2 rows). With vision, pass `--save-candidates` + `query_variants` and run [`web-image-review`](stages/web-image-review.md) before `--promote` (fetch one [`topic-research`](stages/topic-research.md) `source_url` package only after normal search exhausts). Without vision, metadata-ranked best-only or `Needs-Manual` |
+| `slice` | `image-generator.md` §4.3 | After parent sheet is `Generated`: `slice_images.py <sheet>.png --grid RxC --names ... --trim --alpha --strict-alpha` (add `--bg KEY_HEX` for chroma-key) |
+| Derivative | `image-generator.md` §4.4 (layers only) | After canonical source is terminal: `image_treat.py` (`--brightness`/`--contrast`/`--desaturate`/`--grayscale`/`--duotone`/`--blur`/`--fit`) or §4.4 registered layers |
+
+🚧 **Exhausted-automation GATE**: `auto` tries Path A then Path B and never silently drops to Offline Manual. If automation stays unavailable after retry, ask user whether to retry, generate manually (`Needs-Manual`), or drop affected AI rows and repair the plan. Web exhaustion marks `Needs-Manual`, reports, and continues (`image-base.md` §3).
+
+Verify every §VIII row is terminal (no `Pending`, `Failed`, or `Needs-Selection`), then run `python3 ${SKILL_DIR}/scripts/analyze_images.py <project_path>/images`. Auto-proceed to Step 6 — stop here **only** when `generation_mode: split` (print a localized handoff naming `projects/<project_name>` and [`resume-execute`](stages/resume-execute.md)).
+
+---
+
+### Step 6: Executor Phase
+
+🚧 **GATE**: Step 4 (and Step 5 if triggered) complete.
+
+Load the full 20-file Executor reference bundle ([`executor-base.md`](../references/executor-base.md)) + exact locked mode/style files (+ `executor-structured.md` only when `pptx_structure.mode: structured`, and any resolved Chart/Table catalog entry via `executor-visualization.md`) in **one batch** before P01 (never reopen indexes or read unselected siblings):
+
+```
+Read ${SKILL_DIR}/references/executor-base.md
+Read ${SKILL_DIR}/references/shared-standards-core.md
+Read ${SKILL_DIR}/references/semantic-svg.md
+Read ${SKILL_DIR}/references/preset-shape-vocabulary.md
+Read ${SKILL_DIR}/references/native-shape-authoring.md
+Read ${SKILL_DIR}/references/svg-effects.md
+Read ${SKILL_DIR}/references/native-data-interface.md
+Read ${SKILL_DIR}/references/executor-image.md
+Read ${SKILL_DIR}/references/svg-image-embedding.md
+Read ${SKILL_DIR}/references/executor-web-image.md
+Read ${SKILL_DIR}/references/image-layout-patterns.md
+Read ${SKILL_DIR}/references/image-layout-spec.md
+Read ${SKILL_DIR}/references/executor-chart.md
+Read ${SKILL_DIR}/references/executor-table.md
+Read ${SKILL_DIR}/references/executor-visualization.md
+Read ${SKILL_DIR}/references/executor-structure.md
+Read ${SKILL_DIR}/references/topology-assembly.md
+Read ${SKILL_DIR}/references/native-formula.md
+Read ${SKILL_DIR}/references/native-hyperlinks.md
+Read ${SKILL_DIR}/references/executor-notes.md
+Read ${SKILL_DIR}/references/modes/<locked-id>.md          # preset or each mode_references id
+Read ${SKILL_DIR}/references/visual-styles/<locked-id>.md  # preset or each visual_style_references id
+```
+
+- **Context & roster discipline**: reuse retained spec/lock while context is intact; on fresh/compacted context reload once (`failure-recovery.md`). Re-read `spec_lock.md` once silently after P05, P10, P15, … when more pages follow. §IX is the exact ordered roster (count/order invariant without upstream repair within Stage-1 range). Trust latest `analysis/image_analysis.csv`.
+- **Calibration & Live Preview (Mandatory before P01)**:
+  1. Run `python3 ${SKILL_DIR}/scripts/text_measure.py calibrate <project_path> --outline` (writes `validation/text_calibration.json`; estimate all later pages from this table — no per-page measuring, never trim copy to satisfy an estimate).
+  2. Start live preview (unless forbidden by run instructions) and keep it running through Step 7 without waiting:
+     ```bash
+     python3 ${SKILL_DIR}/scripts/svg_editor/server.py <project_path> --live --daemon
+     ```
+  3. Post one compact Design Parameter Confirmation (objective, canvas, body size, palette HEX, font plan, calibration table, and preview URL or failure/disabled note).
+- **Authoring & Cadence (Mandatory)**: hand-write `svg_output/` pages in order (structured routes start from each page's locked prototype SVG per `executor-structured.md`; flat routes follow `executor-base.md` + `semantic-svg.md`). Follow `P01–P05 → early gate (skip if ≤6 pages) → remaining pages → final gate`. Every checker call must follow a gate point or one consolidated repair pass — never run per-page or on individual fixes.
+- **Early gate (rosters ≥7 pages, after P05 before P06)**:
+  ```bash
+  python3 ${SKILL_DIR}/scripts/svg_quality_checker.py <project_path> --canonical-authoring --stage early --json
+  ```
+  Emit one diagnostic line `gate-signal: method=<rule or none> | page-local=<count> | not-exercised=<list>`: resolve repeated/method-level issues (or recalibrate missing roles) before P06; fix page-local bugs in one consolidated pass.
+- **Final Quality Gate (after all SVGs exist, before notes)**:
+  ```bash
+  python3 ${SKILL_DIR}/scripts/svg_quality_checker.py <project_path> --canonical-authoring --stage final --json
+  ```
+  `--json` writes `validation/svg_quality_report.json` (required by export); stdout stays the compact summary (never `cat` the JSON on success; extract only `categories.blocking.issues` if truncated). Ensure every `Native-ready` `=yes` object has its marker/JSON (and stamped `data-pptx-fallback-sha256` for SVG-first). Apply the `[CARRIERS]` review in `executor-base.md` §3. Consolidate fixes and re-verify once.
+- **Conditional late stages (before Step 7)**:
+  - **Speaker Notes**: if §I Speaker Notes is enabled, follow [`executor-notes.md`](../references/executor-notes.md) to validate frozen `notes/total.md` or author it from final SVGs.
+  - **Charts**: if data charts exist, run [`verify-charts`](stages/verify-charts.md).
+  - **Visual review (opt-in only)**: run [`visual-review`](stages/visual-review.md) only on explicit user request.
+  - **Motion**: if `animations.json` exists, explicit per-slide/object motion was requested, or §I Custom Animations is enabled, run [`customize-animations`](stages/customize-animations.md) after notes; for deck-wide flags only, load [`animations.md`](../references/animations.md); otherwise keep `fade` / `none`. Sound follows `animations.md` §2.2 after motion is final.
+
+---
+
+### Step 7: Post-processing & Export
+
+🚧 **GATE**: final checker 0 errors; `notes/total.md` ready if enabled; conditional gates passed.
+
+🚧 **Image readiness GATE**: if any required §VIII row is `Needs-Manual`, pause and list exact missing files — never ship placeholders. Once supplied, rerun `analyze_images.py`, replace placeholders, reconcile `no-crop` ratios, and rerun the final checker.
+
+**Hard rule — strict serial commands**: run one command per step; enter the next only after exit 0 and success criterion holds.
+
+#### Step 7.1 — Split Speaker Notes (only when enabled)
+
+```bash
+python3 ${SKILL_DIR}/scripts/total_md_split.py <project_path>
+```
+
+Success: per-slide files in `notes/` cover every slide. Skip to 7.2 if disabled.
+
+#### Step 7.2 — Self-Contained SVG Preview
+
+```bash
+python3 ${SKILL_DIR}/scripts/finalize_svg.py <project_path>
+```
+
+Success: `svg_final/` populated (absence never blocks 7.3).
+
+#### Step 7.3 — Export Native PPTX
+
+```bash
+python3 ${SKILL_DIR}/scripts/svg_to_pptx.py <project_path>              # Speaker Notes enabled
+python3 ${SKILL_DIR}/scripts/svg_to_pptx.py <project_path> --no-notes   # Speaker Notes disabled
+```
+
+Conditional flags:
+- `--native-charts-and-tables`: explicit editable Chart/Table delivery or structured `chart`/`table` placeholder slot (formulas are always native).
+- `--image-sizing display`: when final checker reports oversized images.
+- `--reflow-text` / `--no-merge`: only on explicit requests for PowerPoint paragraph reflow or one shape per visual line (no multiline slots).
+- Motion: `animations.json` auto-loads; deck-wide flags per `animations.md`; explicit object-motion disable → `-a none`; explicit all-motion disable → `--no-animations`.
+- `--conversion-trace <path>`: opt-in only.
+
+**Success**: exit 0, `exports/<project_name>_<timestamp>.pptx` and `validation/<project_name>_<timestamp>.report.json` (`passed` or `passed-with-warnings`). Read compact `[POSTFLIGHT]` receipt (never `cat` full report on success), disclose material warnings, and report PPTX path. If §I Narration Audio is enabled, proceed to [`generate-audio`](stages/generate-audio.md).
+
+### Revision Round (Delivered Project)
+
+Stay in this route; act at the owning layer without restarting planning. Wording/content edits update the SVG, §IX block, `notes/total.md`, and any repeating page. Adding/dropping/moving slides renumbers files, footers, TOC, §IX, `page_rhythm`/`page_visualizations`, `animations.json`, `notes/total.md`, hyperlinks, and Morph `from` links, and clears stale per-slide `notes/` and `svg_final/` before rerunning. Deck-wide color/font swaps run [`update_spec.py`](../scripts/docs/update_spec.md) (report generated images baked with old accents instead of regenerating unprompted). Rerun final checker, `animation_config.py validate`, Step 7.1 (if notes changed), 7.2, and 7.3.
