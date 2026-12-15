@@ -798,6 +798,7 @@
     .tab-content {
       display: none;
       flex: 1;
+      min-height: 0;
       overflow: hidden;
     }
     .tab-content.active { display: flex; flex-direction: column; }
@@ -887,14 +888,14 @@
       border: 1px solid var(--border);
       border-radius: 14px;
       overflow: hidden;
-      padding: 10px 16px 14px;
+      padding: 12px 16px;
     }
 
     .log-live-stage {
       position: relative;
       flex: 0 1 auto;
       min-height: 0;
-      max-width: 100%;
+      width: 100%;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -903,8 +904,8 @@
     }
 
     #log-live-viewer-img {
-      max-width: calc(100cqw - 32px);
-      max-height: calc(100cqh - 76px);
+      max-width: 100%;
+      max-height: max(120px, calc(100cqh - 60px));
       width: auto;
       height: auto;
       object-fit: contain;
@@ -912,7 +913,7 @@
     }
 
     .log-live-stage:has(+ .slide-edit-dock.hidden) #log-live-viewer-img {
-      max-height: calc(100cqh - 24px);
+      max-height: 100cqh;
     }
 
     /* Thumbnail strip items for the live panel — mirrors .strip-item /
@@ -1181,6 +1182,7 @@
     /* ── Slide PowerPoint-style layout ───────────────────────────────────── */
     #slides-tab-content {
       flex: 1;
+      min-height: 0;
       overflow: hidden;
       display: flex;
       flex-direction: column;
@@ -1202,6 +1204,7 @@
     #slides-ppt-layout {
       display: none;
       flex: 1;
+      min-height: 0;
       overflow: hidden;
     }
 
@@ -1303,13 +1306,13 @@
         radial-gradient(circle at 50% 0, var(--accent-dim), transparent 35rem),
         var(--bg);
       overflow: hidden;
-      padding: 14px clamp(24px, 4vw, 54px) 20px;
+      padding: clamp(14px, 2vw, 24px) clamp(20px, 3vw, 44px);
     }
 
     #slide-viewer-stage {
       flex: 0 1 auto;
       min-height: 0;
-      max-width: 100%;
+      width: 100%;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -1317,9 +1320,10 @@
 
     #slide-viewer-inner {
       position: relative;
-      width: min(calc(100cqw - 48px), calc((100cqh - 104px) * 16 / 9));
-      max-width: 100%;
       aspect-ratio: 16 / 9;
+      width: min(100%, 1080px, calc(max(180px, 100cqh - 68px) * 16 / 9));
+      max-width: 100%;
+      max-height: max(180px, calc(100cqh - 68px));
       background: var(--bg-card);
       border: 1px solid var(--border);
       border-radius: 22px;
@@ -1331,7 +1335,8 @@
     }
 
     #slide-viewer-stage:has(+ .slide-edit-dock.hidden) #slide-viewer-inner {
-      width: min(calc(100cqw - 48px), calc((100cqh - 48px) * 16 / 9));
+      width: min(100%, 1080px, calc(max(180px, 100cqh) * 16 / 9));
+      max-height: 100cqh;
     }
 
     #slide-viewer-img {
@@ -2071,10 +2076,12 @@
       .strip-item { width: 126px; padding: 0; border-left: none; border-bottom: 3px solid transparent; }
       .strip-item.selected { border-bottom-color: var(--accent); }
       #slide-viewer-inner {
-        width: min(100cqw, calc((100cqh - 84px) * 16 / 9));
+        width: min(100%, calc(max(140px, 100cqh - 62px) * 16 / 9));
+        max-height: max(140px, calc(100cqh - 62px));
       }
       #slide-viewer-stage:has(+ .slide-edit-dock.hidden) #slide-viewer-inner {
-        width: min(100cqw, calc((100cqh - 24px) * 16 / 9));
+        width: min(100%, calc(max(140px, 100cqh) * 16 / 9));
+        max-height: 100cqh;
       }
     }
 
