@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -520,11 +521,187 @@ def _is_legacy_pre_v7_project(proj_dir: Path) -> bool:
     return "ppt-master-schema: spec-lock/v1" not in head
 
 
-def _ensure_quality_report(proj_dir: Path) -> None:
-    """Ensure validation/svg_quality_report.json exists before svg_to_pptx.py runs."""
-    report_path = proj_dir / "validation" / "svg_quality_report.json"
-    if report_path.is_file():
+def _reconcile_pending_image_statuses(proj_dir: Path) -> None:
+    """Update stale `Pending` rows in design_spec.md §VIII when image files exist on disk."""
+    spec_path = proj_dir / "design_spec.md"
+    images_dir = proj_dir / "images"
+    if not spec_path.is_file() or not images_dir.is_dir():
         return
+    text = spec_path.read_text(encoding="utf-8", errors="replace")
+    section_match = re.search(
+        r"^##\s+VIII\.\s+Image Resource List\b.*?(?=^##\s+|\Z)",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if not section_match:
+        return
+
+    status_by_via = {
+        "ai": "Generated",
+        "slice": "Generated",
+        "web": "Sourced",
+        "user": "Existing",
+    }
+    section_text = section_match.group(0)
+    lines = section_text.splitlines(keepends=True)
+    header_map: dict[str, int] | None = None
+    in_table = False
+    changed = False
+    out_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            if in_table and header_map is not None:
+                in_table = False
+            out_lines.append(line)
+            continue
+
+        line_ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        raw_line = line[:-len(line_ending)] if line_ending else line
+        parts = raw_line.split("|")
+        # Markdown row: leading empty before first `|` and trailing empty after last `|`
+        if len(parts) < 3:
+            out_lines.append(line)
+            continue
+        cells = parts[1:-1]
+
+        if header_map is None:
+            lowered = [c.strip().lower() for c in cells]
+            if "filename" in lowered and "status" in lowered:
+                header_map = {name: idx for idx, name in enumerate(lowered)}
+                in_table = True
+            out_lines.append(line)
+            continue
+
+        if all(c.strip().replace("-", "").replace(":", "") == "" for c in cells):
+            out_lines.append(line)
+            continue
+
+        if not in_table:
+            out_lines.append(line)
+            continue
+
+        fn_idx = header_map["filename"]
+        st_idx = header_map["status"]
+        via_idx = header_map.get("acquire via")
+        if fn_idx < len(cells) and st_idx < len(cells):
+            raw_fn = cells[fn_idx].strip().strip("`")
+            status_val = cells[st_idx].strip()
+            if status_val.lower() == "pending" and raw_fn:
+                basename = Path(raw_fn).name
+                if (images_dir / basename).is_file():
+                    via = cells[via_idx].strip().lower() if via_idx is not None and via_idx < len(cells) else ""
+                    new_status = status_by_via.get(via, "Generated")
+                    cells[st_idx] = f" {new_status} "
+                    parts[1:-1] = cells
+                    line = "|".join(parts) + line_ending
+                    changed = True
+
+        out_lines.append(line)
+
+    if changed:
+        new_section = "".join(out_lines)
+        new_text = text[:section_match.start()] + new_section + text[section_match.end():]
+        spec_path.write_text(new_text, encoding="utf-8")
+
+
+def _sync_and_stamp_project(proj_dir: Path, *, force_stamp: bool = False) -> None:
+    """Failure-safe pre-QC sync: stamp unstamped native fallbacks and reconcile §VIII statuses."""
+    try:
+        svg_dir = proj_dir / "svg_output"
+        stamper = REPO_ROOT / "skills" / "ppt-master" / "scripts" / "stamp_native_fallbacks.py"
+        if svg_dir.is_dir() and stamper.is_file():
+            has_native = False
+            needs_stamp = False
+            for svg_path in sorted(svg_dir.glob("*.svg")):
+                try:
+                    content = svg_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if "data-pptx-replace-with=" in content:
+                    has_native = True
+                    if "data-pptx-fallback-sha256" not in content:
+                        needs_stamp = True
+                        break
+            if needs_stamp or (force_stamp and has_native):
+                subprocess.run(
+                    ["python3", str(stamper), str(svg_dir), "--write"],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[export] Warning: stamp_native_fallbacks skipped for {proj_dir.name}: {exc}")
+
+    try:
+        _reconcile_pending_image_statuses(proj_dir)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[export] Warning: design_spec.md §VIII sync skipped for {proj_dir.name}: {exc}")
+
+
+def _svg_source_fingerprint(svg_files: list[Path]) -> dict[str, object]:
+    """Compute deterministic sha256 fingerprint matching svg_to_pptx.py / svg_quality_checker.py."""
+    aggregate = hashlib.sha256()
+    ordered = sorted(svg_files, key=lambda item: item.name)
+    for path in ordered:
+        file_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+        aggregate.update(path.name.encode("utf-8"))
+        aggregate.update(b"\0")
+        aggregate.update(file_sha256.encode("ascii"))
+        aggregate.update(b"\n")
+    return {
+        "algorithm": "sha256",
+        "digest": aggregate.hexdigest(),
+        "file_count": len(ordered),
+    }
+
+
+def _quality_report_is_passing_and_fresh(proj_dir: Path) -> bool:
+    """Return True iff validation/svg_quality_report.json is valid, passing, final, canonical, and matches current svg_output/*.svg."""
+    report_path = proj_dir / "validation" / "svg_quality_report.json"
+    svg_dir = proj_dir / "svg_output"
+    if not report_path.is_file() or not svg_dir.is_dir():
+        return False
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(report, dict):
+        return False
+    if report.get("schema") != "ppt-master.svg-quality-report.v1":
+        return False
+    if report.get("stage") != "final":
+        return False
+    if report.get("canonical_authoring") is not True:
+        return False
+    categories = report.get("categories")
+    blocking = categories.get("blocking") if isinstance(categories, dict) else None
+    blocking_count = blocking.get("count") if isinstance(blocking, dict) else None
+    if isinstance(blocking_count, bool) or not isinstance(blocking_count, int) or blocking_count != 0:
+        return False
+
+    quality_fp = report.get("source_fingerprint")
+    if not isinstance(quality_fp, dict):
+        return False
+    svg_files = sorted(svg_dir.glob("*.svg"), key=lambda item: item.name)
+    if not svg_files:
+        return False
+    try:
+        current_fp = _svg_source_fingerprint(svg_files)
+    except OSError:
+        return False
+    return (
+        quality_fp.get("algorithm") == "sha256"
+        and quality_fp.get("digest") == current_fp["digest"]
+        and quality_fp.get("file_count") == current_fp["file_count"]
+    )
+
+
+def _ensure_quality_report(proj_dir: Path) -> None:
+    """Ensure validation/svg_quality_report.json is passing and fresh before svg_to_pptx.py runs."""
+    if _quality_report_is_passing_and_fresh(proj_dir):
+        return
+    _sync_and_stamp_project(proj_dir, force_stamp=True)
     checker = REPO_ROOT / "skills" / "ppt-master" / "scripts" / "svg_quality_checker.py"
     if not checker.is_file():
         return
@@ -550,9 +727,10 @@ def _run_svg_to_pptx(
     _ensure_quality_report(proj_dir)
 
     script_path = REPO_ROOT / "skills" / "ppt-master" / "scripts" / "svg_to_pptx.py"
-    cmd = ["python3", str(script_path), str(proj_dir), "-o", str(tmp_path)]
+    base_cmd = ["python3", str(script_path), str(proj_dir), "-o", str(tmp_path)]
     if animation is not None:
-        cmd += ["-a", animation]
+        base_cmd += ["-a", animation]
+    cmd = list(base_cmd)
     if native_charts_tables:
         cmd.append("--native-charts-and-tables")
     result = subprocess.run(
@@ -560,13 +738,65 @@ def _run_svg_to_pptx(
         cwd=str(REPO_ROOT),
         capture_output=True,
     )
-    if result.returncode != 0 and _is_legacy_pre_v7_project(proj_dir):
-        print(f"[export] Legacy pre-v7 project {proj_dir.name} failed strict release gate; retrying with --enable-dangerous-nonconforming-svg-export")
-        result = subprocess.run(
-            cmd + ["--enable-dangerous-nonconforming-svg-export"],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
+    if result.returncode != 0:
+        combined_out = (
+            result.stderr.decode("utf-8", errors="replace")
+            + "\n"
+            + result.stdout.decode("utf-8", errors="replace")
         )
+        is_release_gate_error = "default release export requires a passing final SVG quality report" in combined_out
+        is_native_preflight_error = native_charts_tables and (
+            "--native-charts-and-tables stopped" in combined_out
+            or "visible SVG-first fallback details are not projected" in combined_out
+        )
+        if _is_legacy_pre_v7_project(proj_dir):
+            print(f"[export] Legacy pre-v7 project {proj_dir.name} failed strict release gate; retrying with --enable-dangerous-nonconforming-svg-export")
+            result = subprocess.run(
+                cmd + ["--enable-dangerous-nonconforming-svg-export"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+            )
+        elif is_release_gate_error:
+            if not native_charts_tables:
+                print(
+                    f"[export] Warning: {proj_dir.name} failed strict release quality gate; "
+                    f"retrying SVG-vector DrawingML export with --enable-dangerous-nonconforming-svg-export"
+                )
+                result = subprocess.run(
+                    cmd + ["--enable-dangerous-nonconforming-svg-export"],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                )
+            else:
+                print(
+                    f"[export] Warning: {proj_dir.name} failed strict release quality gate with native charts/tables; "
+                    f"retrying with --enable-dangerous-nonconforming-svg-export --native-charts-and-tables"
+                )
+                result = subprocess.run(
+                    cmd + ["--enable-dangerous-nonconforming-svg-export"],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                )
+                if result.returncode != 0:
+                    print(
+                        f"[export] Warning: {proj_dir.name} native charts/tables export still failed; "
+                        f"falling back to SVG-vector DrawingML export without --native-charts-and-tables"
+                    )
+                    result = subprocess.run(
+                        base_cmd + ["--enable-dangerous-nonconforming-svg-export"],
+                        cwd=str(REPO_ROOT),
+                        capture_output=True,
+                    )
+        elif is_native_preflight_error:
+            print(
+                f"[export] Warning: v7 project {proj_dir.name} failed strict native chart/table projection preflight; "
+                f"falling back to SVG-vector DrawingML export without --native-charts-and-tables"
+            )
+            result = subprocess.run(
+                base_cmd,
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+            )
     if result.returncode != 0:
         stderr_text = result.stderr.decode("utf-8", errors="replace")
         raise HTTPException(

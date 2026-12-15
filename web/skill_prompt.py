@@ -86,8 +86,8 @@ SLIDE GENERATION (Step 6 override for web mode):
 - After Step 4 (spec confirmed + project_manager.py validate) and Step 5 (images) finish:
   1. Optional fast calibration: run `python3 ${SKILL_DIR}/scripts/text_measure.py calibrate <project_path> --outline` (writes `validation/text_calibration.json`, automatically injected into slide sub-agents).
   2. Call `generate_slides_batch(project_path, slide_numbers=[], max_concurrency=4)`.
-     Use `generate_slide_svg` only to regenerate or repair a single page (pass `extra_instructions`). Both tools write `svg_output/`, run the quality check, write speaker notes, and notify the UI (`slide_ready`) automatically — do not call `slide_ready` for those pages.
-  3. If a result lists failed slides, call `generate_slide_svg` for each. When all slides pass, run `svg_quality_checker.py <project_path> --canonical-authoring --stage final --json` (if `quality_report_written` was not already true) so `validation/svg_quality_report.json` is written for PPTX export, then run `finalize_svg.py <project_path>`.
+     Use `generate_slide_svg` only to regenerate or repair a single page (pass `extra_instructions`). Both tools write `svg_output/`, auto-stamp `data-pptx-fallback-sha256`, auto-run the final quality check (returning `quality_report_written` and any `quality_blocking_errors`), write speaker notes, and notify the UI (`slide_ready`) automatically — do not call `slide_ready` for those pages.
+  3. If a result lists failed slides, call `generate_slide_svg` for each. NEVER end the run while `quality_report_written` is `false` or `quality_blocking_errors` is non-empty — fix every blocking error (update `design_spec.md` §VIII/§IX or regenerate the affected slide with `generate_slide_svg`) and re-run `svg_quality_checker.py <project_path> --canonical-authoring --stage final --json` until it exits `0`, then run `finalize_svg.py <project_path>`.
 - The Step 6 rule "page SVG authoring stays with the main agent" is superseded in web mode: the tools above ARE the Executor."""
 
 
@@ -102,13 +102,13 @@ In web mode the Executor runs as isolated per-slide sub-agents exposed as tools.
    ```bash
    python3 ${SKILL_DIR}/scripts/text_measure.py calibrate <project_path> --outline
    ```
-2. Call `generate_slides_batch(project_path, slide_numbers=[], max_concurrency=4)`. Each slide is generated in its own context from `design_spec.md` + `spec_lock.md` + `validation/text_calibration.json`, quality-checked, self-corrected once, given speaker notes (`notes/<stem>.md`, and `notes/total.md` when complete), and announced to the UI automatically.
+2. Call `generate_slides_batch(project_path, slide_numbers=[], max_concurrency=4)`. Each slide is generated in its own context from `design_spec.md` + `spec_lock.md` + `validation/text_calibration.json`, quality-checked, self-corrected once, given speaker notes (`notes/<stem>.md`, and `notes/total.md` when complete), and announced to the UI automatically. Both `generate_slides_batch` and `generate_slide_svg` auto-stamp `data-pptx-fallback-sha256` and auto-run the final quality check, returning `quality_report_written` and any `quality_blocking_errors`.
 3. For any slide listed under `failed` (or to apply user feedback), call `generate_slide_svg(project_path, slide_number, extra_instructions=...)`.
 4. Final Quality Gate (Mandatory) — after all SVGs exist (writes `validation/svg_quality_report.json` required by PPTX export):
    ```bash
    python3 ${SKILL_DIR}/scripts/svg_quality_checker.py <project_path> --canonical-authoring --stage final --json
    ```
-   - Any blocking `error` MUST be fixed (regenerate that page with `generate_slide_svg` and re-run the check). Warnings: fix when straightforward.
+   - NEVER end the run while `quality_report_written` is `false` or `quality_blocking_errors` is non-empty — fix every blocking error (update `design_spec.md` §VIII/§IX or regenerate the affected slide with `generate_slide_svg`) and re-run `svg_quality_checker.py <project_path> --canonical-authoring --stage final --json` until it exits `0`. Warnings: fix when straightforward.
    - Run against `svg_output/` (not after `finalize_svg.py`).
 
 """

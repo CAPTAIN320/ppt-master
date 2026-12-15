@@ -465,8 +465,9 @@ def _project_block(project: dict) -> str:
         "# ONE batch call with ALL icons you want (12-20 is fine). Unknown names are auto-resolved and reported - never list_dir templates/icons.\n"
         "  validate    : skills/ppt-master/scripts/project_manager.py [\"validate\", <project_path>]   (run right after writing design_spec.md + spec_lock.md)\n"
         "  images      : skills/ppt-master/scripts/analyze_images.py [<project_path>/images]   (only if images/ has files)\n"
-        '  gen img     : skills/ppt-master/scripts/image_gen.py ["--manifest", "<project_path>/images/image_prompts.json"]   (only if confirmed image_usage includes ai)\n'
+        '  gen img     : skills/ppt-master/scripts/image_gen.py ["--manifest", "<project_path>/images/image_prompts.json"]   (only if confirmed image_usage includes ai; after it finishes, update design_spec.md §VIII Status from Pending to Generated or the final quality gate fails)\n'
         '  calibrate   : skills/ppt-master/scripts/text_measure.py ["calibrate", <project_path>, "--outline"]   (optional before generate_slides_batch)\n'
+        '  stamp       : skills/ppt-master/scripts/stamp_native_fallbacks.py ["<project_path>/svg_output", "--write"]   (auto-run by slide tools; re-run if editing native chart/table SVGs)\n'
         '  qc          : skills/ppt-master/scripts/svg_quality_checker.py [<project_path>, "--canonical-authoring", "--stage", "final", "--json"]\n'
         "  finalize    : skills/ppt-master/scripts/finalize_svg.py [<project_path>]\n"
         "Start now: ONE read_file(paths=[references/strategist.md, references/plan-core.md, templates/design_spec_reference.md]) -> confirm_gate -> "
@@ -557,6 +558,9 @@ def _build_user_message(
             "User enabled **Editable Native PowerPoint Charts & Tables**: "
             "Strategist must design data charts and tables as `Native-ready=yes` in `design_spec.md`, "
             "with matching `## page_visualizations` entries (e.g., `chart/<key>` or `table/<key>`) in `spec_lock.md`. "
+            "Naming consistency requirement: the `<key>` in `design_spec.md` §IX `Native-ready: <key>=yes` MUST match "
+            'the exact `<g id="<key>">` and `<metadata>` JSON `"name": "<key>"` (use consistent snake_case like '
+            "`grouped_bar_chart` or `comparison_matrix` across §VII, §IX, and `spec_lock.md`). "
             'Executor must include `data-pptx-replace-with="chart"` on chart groups and `data-pptx-replace-with="table"` '
             "on table groups so `--native-charts-and-tables` exports natively editable PowerPoint charts and tables."
         )

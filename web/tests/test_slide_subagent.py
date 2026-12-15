@@ -1234,6 +1234,121 @@ def test_generation_duration_formatting_and_store():
                 js_mod._log_queues.pop(jid, None)
                 js_mod._log_len.pop(jid, None)
 
+
+def test_v7_native_fallback_stamping_and_image_status_sync():
+    # 1. _sync_design_spec_image_statuses updates existing Pending rows by Acquire via,
+    #    leaves missing Pending rows untouched, and is idempotent on repeat calls.
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        proj = _make_project(tmp)
+        img_dir = proj / "images"
+        img_dir.mkdir(exist_ok=True)
+        (img_dir / "hero_ai.png").write_bytes(b"png")
+        (img_dir / "photo_web.jpg").write_bytes(b"jpg")
+        (img_dir / "logo_user.png").write_bytes(b"png")
+
+        spec_content = (
+            "# Design Spec\n\n"
+            "## VIII. Image Resource List\n\n"
+            "| Filename | Acquire via | Target Page | Status |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `hero_ai.png` | ai | P01 | Pending |\n"
+            "| `photo_web.jpg` | web | P02 | Pending |\n"
+            "| `logo_user.png` | user | P03 | Pending |\n"
+            "| `missing.png` | ai | P04 | Pending |\n\n"
+            "## IX. Page-by-Page Outline\n\n"
+            "#### Slide 01 - Overview\n"
+            "- **Title**: Overview\n"
+            "- **Layout**: Clean title\n\n"
+            "#### Slide 02 - Sales Comparison\n"
+            "- **Title**: Sales Comparison\n"
+            "- **Native-ready**: grouped_bar_chart=yes\n"
+        )
+        (proj / "design_spec.md").write_text(spec_content, encoding="utf-8")
+
+        updated_first = ss._sync_design_spec_image_statuses(proj)
+        assert updated_first == 3, updated_first
+        synced = (proj / "design_spec.md").read_text(encoding="utf-8")
+        assert "| `hero_ai.png` | ai | P01 | Generated |" in synced, synced
+        assert "| `photo_web.jpg` | web | P02 | Sourced |" in synced, synced
+        assert "| `logo_user.png` | user | P03 | Existing |" in synced, synced
+        assert "| `missing.png` | ai | P04 | Pending |" in synced, synced
+
+        updated_second = ss._sync_design_spec_image_statuses(proj)
+        assert updated_second == 0, updated_second
+
+        # 2. build_slide_messages injects <native_data_interface> iff Native-ready has =yes
+        msgs_plain = ss.build_slide_messages(proj, 1, "01_overview.svg", "", False, None)
+        assert "<native_data_interface>" not in msgs_plain[1]["content"]
+
+        msgs_native = ss.build_slide_messages(proj, 2, "02_sales.svg", "", False, None)
+        assert "<native_data_interface>" in msgs_native[1]["content"]
+
+        # 3. _stamp_native_fallbacks returns (True, "") on plain SVGs and stamps
+        #    data-pptx-fallback-sha256 onto a valid native chart <g> element.
+        plain_svg = proj / "svg_output" / "01_plain.svg"
+        plain_svg.write_text(GOOD_SVG, encoding="utf-8")
+        assert ss._stamp_native_fallbacks(plain_svg) == (True, "")
+        assert "data-pptx-fallback-sha256=" not in plain_svg.read_text(encoding="utf-8")
+
+        chart_svg = proj / "svg_output" / "02_chart.svg"
+        chart_svg.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">'
+            '<rect width="1280" height="720" fill="#FFFFFF"/>'
+            '<g id="grouped_bar_chart" data-pptx-bounds="80 140 1120 460" data-pptx-replace-with="chart">'
+            '<metadata type="application/json">'
+            '{"name":"grouped_bar_chart","x":80,"y":140,"width":1120,"height":460,"type":"column",'
+            '"categories":["Q1","Q2"],"series":[{"name":"2025","values":[10,20]}]}'
+            '</metadata>'
+            '<rect x="200" y="300" width="80" height="200" fill="#2563EB"/>'
+            '<rect x="420" y="200" width="80" height="300" fill="#2563EB"/>'
+            '</g></svg>',
+            encoding="utf-8",
+        )
+        ok, msg = ss._stamp_native_fallbacks(chart_svg)
+        assert ok is True, msg
+        stamped_text = chart_svg.read_text(encoding="utf-8")
+        assert 'data-pptx-fallback-sha256="' in stamped_text, stamped_text
+        # Verify attribute is on the <g> element itself
+        g_open = stamped_text[stamped_text.index("<g "):stamped_text.index(">", stamped_text.index("<g ")) + 1]
+        assert "data-pptx-replace-with=\"chart\"" in g_open and "data-pptx-fallback-sha256=\"" in g_open, g_open
+
+
+def test_native_projection_blocker_promotion_and_checklist():
+    with tempfile.TemporaryDirectory() as t:
+        table_svg = Path(t) / "02_table.svg"
+        table_svg.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720" font-family="Arial">'
+            '<rect width="1280" height="720" fill="#FFFFFF"/>'
+            '<g id="tea_table" data-pptx-bounds="80 140 1120 300" data-pptx-replace-with="table">'
+            '<metadata type="application/json">'
+            '{"schema":"ppt-master.semantic-table.v2","name":"tea_table","x":80,"y":140,"width":1120,"height":300,'
+            '"columns":["Cultivar","Region"],'
+            '"rows":[["Sencha","Shizuoka"],["Gyokuro","Uji"]]}'
+            '</metadata>'
+            '<rect x="80" y="140" width="1120" height="60" fill="#1F4E3D"/>'
+            '<text x="100" y="176" font-size="18" font-weight="700" text-anchor="start" fill="#FFFFFF">Cultivar</text>'
+            '<text x="660" y="176" font-size="18" font-weight="700" text-anchor="start" fill="#FFFFFF">Region</text>'
+            '<rect x="80" y="200" width="1120" height="120" fill="#F8FAF8"/>'
+            '<text x="100" y="250" font-size="16" fill="#1A1A1A">Sencha</text>'
+            '<text x="660" y="250" font-size="16" fill="#1A1A1A">Shizuoka</text>'
+            '<rect x="80" y="320" width="1120" height="120" fill="#FFFFFF"/>'
+            '<text x="100" y="370" font-size="16" fill="#1A1A1A">Gyokuro</text>'
+            '<text x="660" y="370" font-size="16" fill="#1A1A1A">Uji</text>'
+            '</g></svg>',
+            encoding="utf-8",
+        )
+        ok, msg = ss._stamp_native_fallbacks(table_svg)
+        assert ok is True, msg
+        qc = ss._run_quality_check(table_svg)
+        assert qc["checked"] is True, qc
+        assert any(ss._NATIVE_EXPORT_BLOCKER in str(e) for e in qc["errors"]), qc
+        assert not any(ss._NATIVE_EXPORT_BLOCKER in str(w) for w in qc["warnings"]), qc
+
+    block = ss._native_data_interface_block()
+    for token in ("SVG-FIRST PROJECTION CHECKLIST", "columns[]", "show_legend", "major_unit", "show_value"):
+        assert token in block, (token, block)
+
 if __name__ == "__main__":
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

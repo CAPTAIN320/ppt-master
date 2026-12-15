@@ -60,8 +60,14 @@ Use ONLY colours, font stacks, font sizes, icons and images from `spec_lock.md`.
 - Gradients: `<linearGradient>` / `<radialGradient>` in `<defs>`, >= 2 stops. Dashes: `stroke-dasharray`. Arcs / donuts: `<path d="... A ...">`.
 
 ## 10. Charts & Tables
-- On a chart page keep everything inside `<g id="chartArea">` and emit `<!-- chart-plot-area: x_min,y_min,x_max,y_max -->` (or `pie | center: cx,cy | radius: r`). Follow the supplied visualization template geometry; draw axes, gridlines and value labels.
-- When `design_spec.md` marks an object `Native-ready=yes`, include `data-pptx-replace-with="chart"` or `data-pptx-replace-with="table"` with its JSON/data attributes if specified.
+- On a chart page keep everything inside `<g id="chartArea">` (or `<g id="<key>">` for a `Native-ready` chart) and emit `<!-- chart-plot-area: x_min,y_min,x_max,y_max -->` (or `pie | center: cx,cy | radius: r`). Follow the supplied visualization template geometry; draw axes, gridlines and value labels.
+- **Native replacement markers (v7.1.0)**: when `design_spec.md` §IX declares `Native-ready: <key>=yes`, wrap the complete visible SVG fallback in `<g id="<key>" data-pptx-bounds="x y w h" data-pptx-replace-with="chart|table">` (no rotate/skew/matrix transform) with exactly one `<metadata type="application/json">` child whose `"name"` equals `<key>` verbatim (never rename hyphenated/underscored keys) plus explicit `"x"`, `"y"`, `"width"`, `"height"` in absolute slide coordinates:
+  - For `table`: include `"schema": "ppt-master.semantic-table.v2"`, `"columns"`, `"rows"`, and `"style"`.
+  - For `chart`: include `"type"` (supported classic/ChartEx type), `"categories"`, `"series"`, and `"style"`.
+  - **Table projection**: write `columns[]` as `{"text": "...", "bold": true, "align": "l"|"ctr"|"r"}` objects whenever SVG headers are bold or left/right-aligned (OOXML defaults headers to centered, non-bold), and project header/body/band fills, col-0 emphasis, `column_widths`, `row_heights`, and per-side `borders`.
+  - **Chart projection**: project every visible `<text>` inside the chart `<g>` — legend names via `"show_legend": true` + `"legend_position"`, value-axis ticks via `"axes": {"value": {"minimum": ..., "maximum": ..., "major_unit": ...}}` (all three required), and data labels via `"data_labels": {"show_value": true, "number_format": "..."}` (never `"visible": true`).
+  - **No stray chart text**: only include `"title"`, `"subtitle"`, or `"axis_titles"` when that exact string appears verbatim inside the chart `<g>`; place decorative titles/callouts outside `<g data-pptx-replace-with="chart">` (or list extra inside-`<g>` notes verbatim under `"caption"`/`"source"`/`"notes"`).
+  - Do NOT invent `data-pptx-fallback-sha256` — the server stamps it automatically after generation.
 
 ## 11. Layout safety (Anti-Overlap)
 1. Lay out the title block FIRST: estimate line count from `<text_calibration>` or glyph widths, then `title_bottom = y0 + lines * font_size * line_height`.
